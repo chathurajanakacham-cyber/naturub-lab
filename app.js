@@ -1,0 +1,1524 @@
+/* =====================================================================
+   Naturub Lab – test results app (web + mobile)            version 2
+   Plain JavaScript, no build step. Data: Supabase (or demo mode).
+   ===================================================================== */
+const CFG = window.APP_CONFIG || {};
+const { METHODS, TEMPLATES, LIBRARY, PRESETS, STAGES, GRADES, STAIN } = window.LAB;
+const DEMO = !CFG.SUPABASE_URL || !CFG.SUPABASE_ANON_KEY;
+const LOGO = CFG.LOGO || 'icons/logo.png';
+const MARK = CFG.MARK || 'icons/mark.png';
+
+const STATUS = {
+  received: { label: 'Received', cls: 'st-received' },
+  testing: { label: 'Testing', cls: 'st-testing' },
+  returned: { label: 'Returned', cls: 'st-returned' },
+  submitted: { label: 'Awaiting approval', cls: 'st-submitted' },
+  approved: { label: 'Approved', cls: 'st-approved' },
+};
+const OPEN = ['received', 'testing', 'returned'];
+const ROLE_LABEL = { technician: 'Technician', supervisor: 'Lab Supervisor', head: 'Head of Laboratory', admin: 'Administrator' };
+const RIGHTS = [
+  ['receive', 'Receive samples'], ['enter', 'Enter results'], ['edit_req', 'Edit requirements & tests'],
+  ['submit', 'Submit for approval'], ['approve', 'Approve / return reports'], ['reopen', 'Re-open approved reports'],
+  ['formats', 'Create & edit buyer formats'], ['reports', 'View summary reports'], ['users', 'Manage users & rights'],
+];
+const ROLE_RIGHTS = {   // keep in step with role_default() in supabase/schema.sql
+  technician: ['receive', 'enter', 'edit_req'],
+  supervisor: ['receive', 'enter', 'edit_req', 'submit', 'reports'],
+  head: ['receive', 'enter', 'edit_req', 'submit', 'approve', 'formats', 'reports'],
+  admin: RIGHTS.map(r => r[0]),
+};
+const KINDS = {
+  claim: 'Claim ± tolerance', range: 'Min – Max range', min: 'Minimum value', max: 'Maximum value',
+  grade: 'Grey-scale grade', stain: 'Staining (6 fibres)', eval: 'Satisfactory / Not satisfactory',
+  pair: 'Two readings (from – to)', data: 'Report data only',
+};
+
+const S = { user: null, profile: null, people: {}, unsub: null, formats: {}, methods: {} };
+
+/* ---------------------------- utilities ---------------------------- */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const num = v => (v === '' || v === null || v === undefined || isNaN(Number(v)) ? null : Number(v));
+const r3 = n => Math.round(n * 1000) / 1000;
+const fmtDate = d => (d ? new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : '');
+const fmtDT = d => (d ? new Date(d).toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '');
+const uid = () => 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+const clone = o => JSON.parse(JSON.stringify(o));
+const who = id => (id && S.people[id]?.full_name) || '';
+function hasRight(p, r) {
+  if (!p || p.active === false) return false;
+  if (p.rights && r in p.rights) return !!p.rights[r];
+  return (ROLE_RIGHTS[p.role] || []).includes(r);
+}
+const can = r => hasRight(S.profile, r);
+
+function toast(msg, bad) {
+  const t = $('#toast'); if (!t) return;
+  t.textContent = msg; t.className = 'toast show' + (bad ? ' bad' : '');
+  clearTimeout(t._h); t._h = setTimeout(() => (t.className = 'toast'), 2800);
+}
+const errMsg = e => e?.message || e?.error_description || String(e);
+
+/* in-page dialog (browser pop-ups are blocked in some places) */
+function modal(inner, onOk) {
+  return new Promise(res => {
+    const d = document.createElement('div'); d.className = 'modal';
+    d.innerHTML = `<div class="mbox">${inner}<div class="actions"><button class="btn" data-x="0">Cancel</button><button class="btn primary" data-x="1">OK</button></div></div>`;
+    document.body.appendChild(d);
+    (d.querySelector('input,select,textarea') || d.querySelector('[data-x="1"]')).focus();
+    d.addEventListener('click', e => {
+      const x = e.target.dataset?.x;
+      if (x === undefined && e.target !== d) return;
+      if (x === '1') { const v = onOk ? onOk(d) : true; if (v === undefined) return; d.remove(); res(v); }
+      else { d.remove(); res(null); }
+    });
+  });
+}
+const ask = (msg, withInput) => modal(`<p>${esc(msg)}</p>${withInput ? '<textarea rows="3"></textarea>' : ''}`,
+  d => (withInput ? d.querySelector('textarea').value.trim() || null : true));
+
+function gradeNum(g) {
+  if (g === null || g === undefined || g === '') return null;
+  const s = String(g).trim();
+  if (s.includes('-')) { const [a, b] = s.split('-').map(Number); return (a + b) / 2; }
+  return num(s);
+}
+function gradeLabel(g, dec) {
+  const n = gradeNum(g); if (n === null) return '';
+  if (dec) return n.toFixed(1);
+  return n % 1 ? `${n - 0.5}-${n + 0.5}` : String(n);
+}
+
+/* ---------------------- requirements & verdicts --------------------- */
+const widthTol = c => (c < 10 ? 0.5 : c < 50 ? 1.0 : 2.0);
+function effTol(req) {
+  if (req.auto === 'width') { const c = num(req.claim); return c === null ? null : widthTol(c); }
+  return num(req.tol);
+}
+function limits(row, req) {
+  if (!['claim', 'pair'].includes(row.kind) || !req) return null;
+  const c = num(req.claim), t = effTol(req);
+  if (c === null || t === null) return null;
+  return req.tolType === '%' ? { min: r3(c * (1 - t / 100)), max: r3(c * (1 + t / 100)) } : { min: r3(c - t), max: r3(c + t) };
+}
+const sgn = n => (n > 0 ? '+' + n : String(n));
+
+function reqText(row, req, dec) {
+  req = req || {};
+  const u = row.unit === '%' ? '%' : '';
+  let s = '-';
+  switch (row.kind) {
+    case 'claim': case 'pair': {
+      if (row.kind === 'pair' && num(req.claim) === null && num(req.tol) === null) break;
+      const t = effTol(req), unitTxt = req.tolType === '%' ? '%' : (row.unit && row.unit !== '%' ? ' ' + row.unit : '');
+      const tolTxt = t === null ? (req.auto === 'width' ? 'auto' : '___') : (req.tolType === '%' ? t + '%' : (req.auto === 'width' ? t.toFixed(1) : String(t)) + unitTxt);
+      const L = limits(row, req);
+      s = `Claim ${num(req.claim) === null ? '____' : req.claim} ± ${tolTxt}` + (L ? `  (Min ${L.min} – Max ${L.max})` : '');
+      if (row.kind === 'pair' && req.tolType !== '%' && t !== null && row.unit === 'mm') s += ` [± ${(t / 10).toFixed(1)} cm]`;
+      if (req.auto === 'width' && num(req.claim) === null) s += ' · width rule: <10 mm ±0.5, 10–49 ±1.0, ≥50 ±2.0';
+      if (req.lock) s += ' · fixed';
+      return s;
+    }
+    case 'range':
+      if (num(req.min) !== null || num(req.max) !== null)
+        s = `${num(req.min) === null ? '___' : sgn(req.min) + u} to ${num(req.max) === null ? '___' : sgn(req.max) + u}`;
+      break;
+    case 'min': if (num(req.min) !== null) s = `Min ${req.min}${u}`; break;
+    case 'max': if (num(req.max) !== null) s = `Max ${req.max}${u}`; break;
+    case 'grade': if (req.min) s = `Min Grade ${gradeLabel(req.min, dec)}`; break;
+    case 'stain': if (req.min) s = `Min Grade ${gradeLabel(req.min, dec)} each`; break;
+    case 'eval': return row.note || 'Satisfactory';
+    case 'data': return row.note || '-';
+  }
+  return row.note ? (s === '-' ? row.note : `${s} – ${row.note}`) : s;
+}
+
+function evaluate(row, req, val) {
+  req = req || {};
+  switch (row.kind) {
+    case 'claim': {
+      const v = num(val); if (v === null) return null;
+      const L = limits(row, req); if (!L) return 'DATA';
+      return v >= L.min && v <= L.max ? 'PASS' : 'FAIL';
+    }
+    case 'pair': {
+      const vs = (Array.isArray(val) ? val : []).map(num).filter(x => x !== null);
+      if (!vs.length) return null;
+      const L = limits(row, req); if (!L) return 'DATA';
+      return vs.every(v => v >= L.min && v <= L.max) ? 'PASS' : 'FAIL';
+    }
+    case 'range': {
+      const v = num(val); if (v === null) return null;
+      const a = num(req.min), b = num(req.max);
+      if (a === null && b === null) return 'DATA';
+      return (a === null || v >= a) && (b === null || v <= b) ? 'PASS' : 'FAIL';
+    }
+    case 'min': { const v = num(val); if (v === null) return null; const a = num(req.min); return a === null ? 'DATA' : v >= a ? 'PASS' : 'FAIL'; }
+    case 'max': { const v = num(val); if (v === null) return null; const a = num(req.max); return a === null ? 'DATA' : v <= a ? 'PASS' : 'FAIL'; }
+    case 'grade': { const g = gradeNum(val); if (g === null) return null; const m = gradeNum(req.min); return m === null ? 'DATA' : g >= m ? 'PASS' : 'FAIL'; }
+    case 'stain': {
+      if (!Array.isArray(val) || val.length < 6 || val.some(x => gradeNum(x) === null)) return null;
+      const m = gradeNum(req.min); if (m === null) return 'DATA';
+      return val.every(x => gradeNum(x) >= m) ? 'PASS' : 'FAIL';
+    }
+    case 'eval': return val === 'Satisfactory' ? 'PASS' : val === 'Not satisfactory' ? 'FAIL' : null;
+    default: return val === null || val === undefined || String(val).trim() === '' ? null : 'DATA';
+  }
+}
+
+function valueText(row, val, dec) {
+  if (val === null || val === undefined) return '';
+  if (row.kind === 'stain') return Array.isArray(val) ? val.map(x => gradeLabel(x, dec) || '__').join(' / ') : '';
+  if (row.kind === 'grade') return gradeLabel(val, dec);
+  if (row.kind === 'pair') return Array.isArray(val) ? val.filter(x => x !== null && x !== '').join(' – ') : '';
+  return String(val);
+}
+const finalVerdict = r => (r ? r.override || r.verdict : null);
+function overallOf(rows, R) {
+  const v = rows.map(t => finalVerdict(R[t.id]));
+  if (!v.length || v.some(x => !x)) return null;
+  return v.includes('FAIL') ? 'FAIL' : v.includes('PASS') ? 'PASS' : 'DATA';
+}
+const allRows = s => s.tests.sections.flatMap(x => x.tests);
+function defaultReq(kind) {
+  return { claim: { claim: null, tol: null, tolType: '%' }, pair: { claim: null, tol: 20, tolType: 'abs' }, range: { min: null, max: null },
+    min: { min: null }, max: { max: null }, grade: { min: '4' }, stain: { min: '4' } }[kind] || {};
+}
+
+/* copy a test method into a sample or buyer: unique ids inside it */
+function snapMethod(m, used, keepRowIds) {
+  const sec = clone(m); delete sec.builtin; delete sec.custom; delete sec.active;
+  const base = String(m.code || m.id || 'm').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  let id = base, n = 2; while (used.has(id)) id = base + '_' + n++;
+  used.add(id); sec.id = id; sec.code = m.code || sec.code;
+  sec.params = sec.params || [];
+  sec.tests = sec.tests.map(t => Object.assign(t, { id: keepRowIds ? t.id.split('__').pop() : id + '__' + t.id.split('__').pop(), method: t.method || sec.method }));
+  return sec;
+}
+
+/* ------------- shared form pieces: requirement & test details ------- */
+function gradeSel(val, attrs, dec) {
+  return `<select ${attrs}><option value=""></option>${GRADES.map(g => `<option value="${g}" ${String(val) === g ? 'selected' : ''}>${gradeLabel(g, dec)}</option>`).join('')}</select>`;
+}
+function reqFields(row, req, a, dec) {
+  req = req || {};
+  const inp = (f, label, v) => `<label>${label}<input ${a} data-f="${f}" inputmode="decimal" value="${esc(v ?? '')}"></label>`;
+  switch (row.kind) {
+    case 'claim': case 'pair':
+      return inp('claim', 'Claim / mid value' + (row.unit ? ` (${esc(row.unit)})` : ''), req.claim)
+        + `<label>± Tolerance${req.lock ? ' (fixed)' : ''}<input ${a} data-f="tol" inputmode="decimal" value="${esc(req.auto === 'width' ? (effTol(req) ?? '') : req.tol ?? '')}" ${req.auto === 'width' || req.lock ? 'disabled' : ''}></label>`
+        + `<label>Tolerance in<select ${a} data-f="tolType" ${req.lock ? 'disabled' : ''}><option value="%" ${req.tolType === '%' ? 'selected' : ''}>% of claim</option><option value="abs" ${req.tolType !== '%' ? 'selected' : ''}>${esc(row.unit && row.unit !== '%' ? row.unit : 'units')}</option></select></label>`
+        + (row.id === 'width' || req.auto === 'width' || /width/i.test(row.name) ? `<label class="chk inline"><input type="checkbox" ${a} data-f="auto" ${req.auto === 'width' ? 'checked' : ''}> Auto width tolerance</label>` : '');
+    case 'range': return inp('min', 'Min', req.min) + inp('max', 'Max', req.max);
+    case 'min': return inp('min', 'Min', req.min);
+    case 'max': return inp('max', 'Max', req.max);
+    case 'grade': case 'stain': return `<label>Min grade${gradeSel(req.min, `${a} data-f="min"`, dec)}</label>`;
+    default: return '';
+  }
+}
+function defFields(row, a) {
+  return `<label class="span2">Test name<input ${a} data-d="name" value="${esc(row.name)}"></label>
+    <label>Method<input ${a} data-d="method" value="${esc(row.method)}"></label>
+    <label>Unit<input ${a} data-d="unit" value="${esc(row.unit)}"></label>
+    <label class="span2">Result type<select ${a} data-d="kind">${Object.entries(KINDS).map(([k, v]) => `<option value="${k}" ${row.kind === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+    <label class="span2">Requirement note (optional)<input ${a} data-d="note" value="${esc(row.note || '')}"></label>`;
+}
+
+/* "+ Add test" picker: presets, library or a custom test */
+async function pickTest(section) {
+  const opts = PRESETS.map((g, gi) => `<optgroup label="${esc(g.group)}">${g.items.map((it, ii) => `<option value="p${gi}_${ii}">${esc(it.label)}</option>`).join('')}</optgroup>`).join('')
+    + `<optgroup label="Test library">${LIBRARY.tests.map((t, i) => `<option value="l${i}">${esc(t.name)} [${esc(t.method)}]</option>`).join('')}</optgroup>`
+    + `<optgroup label="Your own"><option value="custom">Custom test…</option></optgroup>`;
+  const html = `<h3>Add a test to ${esc(section.title)}</h3>
+    <label>Choose<select id="pk">${opts}</select></label>
+    <label id="pkask" hidden><span></span><input id="pkn"></label>
+    <div id="pkc" class="grid2" hidden>
+      <label class="span2">Test name<input id="cn"></label><label>Method<input id="cm" value="${esc(section.method || '')}"></label>
+      <label>Unit<input id="cu"></label>
+      <label class="span2">Result type<select id="ck">${Object.entries(KINDS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
+    </div>`;
+  const p = modal(html, d => {
+    const v = d.querySelector('#pk').value;
+    if (v === 'custom') {
+      const name = d.querySelector('#cn').value.trim(); if (!name) { d.querySelector('#cn').focus(); return undefined; }
+      const kind = d.querySelector('#ck').value;
+      return { id: uid(), name, method: d.querySelector('#cm').value, unit: d.querySelector('#cu').value, kind, req: defaultReq(kind) };
+    }
+    if (v[0] === 'l') { const t = clone(LIBRARY.tests[+v.slice(1)]); t.id = uid(); return t; }
+    const [gi, ii] = v.slice(1).split('_').map(Number), it = PRESETS[gi].items[ii];
+    const n = d.querySelector('#pkn').value.trim();
+    if (it.ask && !n) { d.querySelector('#pkn').focus(); return undefined; }
+    const row = clone(it.row); row.id = uid(); row.name = row.name.replace('{n}', n); row.method = row.method || section.method || '';
+    return row;
+  });
+  const d = $$('.modal').pop(), sel = $('#pk', d);
+  const upd = () => {
+    const v = sel.value, it = v[0] === 'p' ? PRESETS[+v.slice(1).split('_')[0]].items[+v.split('_')[1]] : null;
+    $('#pkask', d).hidden = !it?.ask; if (it?.ask) $('#pkask span', d).textContent = it.ask;
+    $('#pkc', d).hidden = v !== 'custom';
+  };
+  sel.onchange = upd; upd();
+  return p;
+}
+
+/* ------------------------------ data ------------------------------- */
+let sb = null;
+const API = DEMO ? demoApi() : supaApi();
+const LIST_COLS = 'id,report_no,stage,sample_type,template_code,buyer_name,customer_name,job_po,reference_no,item_description,color,priority,due_date,status,overall,summary,received_at,received_by,tested_at,tested_by,approved_at,approved_by';
+
+function supaApi() {
+  const one = ({ data, error }) => { if (error) throw error; return data; };
+  return {
+    async init() {
+      const { createClient } = await import('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm');
+      sb = createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY);
+      const { data } = await sb.auth.getSession();
+      return data.session?.user || null;
+    },
+    async signIn(email, password) { const { data, error } = await sb.auth.signInWithPassword({ email, password }); if (error) throw error; return data.user; },
+    async signOut() { await sb.auth.signOut(); },
+    async resetPassword(email) { const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname }); if (error) throw error; },
+    async updatePassword(password) { const { error } = await sb.auth.updateUser({ password }); if (error) throw error; },
+    async profiles() { return one(await sb.from('profiles').select('*').order('full_name')); },
+    async updateProfile(id, patch) { return one(await sb.from('profiles').update(patch).eq('id', id).select().single()); },
+    async formats() { return one(await sb.from('buyer_formats').select('*')); },
+    async saveFormat(f) { return one(await sb.from('buyer_formats').upsert(f).select().single()); },
+    async deleteFormat(code) { one(await sb.from('buyer_formats').delete().eq('code', code)); },
+    async methods() { return one(await sb.from('test_methods').select('*')); },
+    async saveMethod(m) { return one(await sb.from('test_methods').upsert(m).select().single()); },
+    async deleteMethod(code) { one(await sb.from('test_methods').delete().eq('code', code)); },
+    async listSamples(since) {
+      let q = sb.from('samples').select(LIST_COLS).order('received_at', { ascending: false });
+      q = since ? q.gte('received_at', since) : q.limit(500);
+      return one(await q);
+    },
+    async getSample(id) { return one(await sb.from('samples').select('*').eq('id', id).single()); },
+    async createSample(o) { return one(await sb.from('samples').insert(o).select().single()); },
+    async updateSample(id, patch) { return one(await sb.from('samples').update(patch).eq('id', id).select().single()); },
+    async results(id) { return one(await sb.from('test_results').select('*').eq('sample_id', id)); },
+    async saveResult(r) { return one(await sb.from('test_results').upsert(r).select().single()); },
+    async deleteResult(id, tid) { one(await sb.from('test_results').delete().eq('sample_id', id).eq('test_id', tid)); },
+    async events(id) { return one(await sb.from('sample_events').select('*').eq('sample_id', id).order('created_at')); },
+    async addEvent(sample_id, action, note) { await sb.from('sample_events').insert({ sample_id, action, note }); },
+    async uploadPhoto(id, blob) {
+      const path = `${id}/${Date.now()}.jpg`;
+      const { error } = await sb.storage.from('specimens').upload(path, blob, { contentType: 'image/jpeg' });
+      if (error) throw error; return path;
+    },
+    async photoUrls(paths) {
+      if (!paths.length) return {};
+      const { data } = await sb.storage.from('specimens').createSignedUrls(paths, 3600);
+      return Object.fromEntries((data || []).map(d => [d.path, d.signedUrl]));
+    },
+    async removePhoto(path) { await sb.storage.from('specimens').remove([path]); },
+    subscribe(cb) { const ch = sb.channel('samples-live').on('postgres_changes', { event: '*', schema: 'public', table: 'samples' }, cb).subscribe(); return () => sb.removeChannel(ch); },
+    onAuth(cb) { sb.auth.onAuthStateChange(ev => cb(ev)); },
+  };
+}
+
+function demoApi() {
+  const KEY = 'naturub_lab_demo_v3';
+  let mem = null;
+  const load = () => { if (mem) return mem; try { mem = JSON.parse(localStorage.getItem(KEY)); } catch (e) { /* blocked */ } return (mem = mem || { samples: [], results: {}, events: [], formats: {}, methods: {}, people: null, seq: 0 }); };
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(mem)); } catch (e) { /* blocked */ } };
+  const db = load();
+  if (!db.people) db.people = Object.fromEntries(Object.entries(ROLE_LABEL).map(([k, v]) => ['demo-' + k, { id: 'demo-' + k, full_name: { technician: 'Ahmed Hassan', supervisor: 'Mona Adel', head: 'Dr. Karim Fathy', admin: 'Lab Administrator' }[k], role: k, active: true, rights: null }]));
+  let me = null;
+  try { me = JSON.parse(sessionStorage.getItem('naturub_demo_user')); } catch (e) { /* ignore */ }
+  const api = {
+    async init() { return me; },
+    async signIn(role) { me = { id: 'demo-' + role }; try { sessionStorage.setItem('naturub_demo_user', JSON.stringify(me)); } catch (e) { /* ignore */ } return me; },
+    async signOut() { me = null; try { sessionStorage.removeItem('naturub_demo_user'); } catch (e) { /* ignore */ } },
+    async profiles() { return clone(Object.values(load().people)); },
+    async updateProfile(id, patch) { Object.assign(load().people[id], patch); save(); return clone(load().people[id]); },
+    async formats() { return clone(Object.values(load().formats)); },
+    async saveFormat(f) { load().formats[f.code] = Object.assign({ updated_at: new Date().toISOString() }, f); save(); return f; },
+    async deleteFormat(code) { delete load().formats[code]; save(); },
+    async methods() { return clone(Object.values(load().methods || {})); },
+    async saveMethod(m) { (load().methods = load().methods || {})[m.code] = Object.assign({ updated_at: new Date().toISOString() }, m); save(); return m; },
+    async deleteMethod(code) { delete load().methods[code]; save(); },
+    async listSamples(since) { return clone(load().samples).filter(s => !since || s.received_at >= since).sort((a, b) => b.received_at.localeCompare(a.received_at)); },
+    async getSample(id) { const s = load().samples.find(x => x.id === id); if (!s) throw new Error('Not found'); return clone(s); },
+    async createSample(o) {
+      const d = load(); d.seq++;
+      const s = Object.assign({ id: uid(), report_no: `NAE-LAB-${String(new Date().getFullYear()).slice(2)}-${String(d.seq).padStart(5, '0')}`,
+        status: 'received', photos: [], params: {}, received_by: me?.id, received_at: new Date().toISOString() }, o);
+      d.samples.push(s); save(); return clone(s);
+    },
+    async updateSample(id, patch) {
+      const s = load().samples.find(x => x.id === id);
+      if (s.status === 'approved' && !can('reopen')) throw new Error('Report is approved and locked');
+      if (patch.status === 'submitted' && s.status !== 'submitted') { patch.tested_by = me.id; patch.tested_at = new Date().toISOString(); }
+      if (patch.status === 'approved' && s.status !== 'approved') { patch.approved_by = me.id; patch.approved_at = new Date().toISOString(); }
+      Object.assign(s, patch, { updated_at: new Date().toISOString() }); save(); return clone(s);
+    },
+    async results(id) { return clone(Object.values(load().results[id] || {})); },
+    async saveResult(r) {
+      const d = load(), s = d.samples.find(x => x.id === r.sample_id);
+      if (['submitted', 'approved'].includes(s.status) && !can('reopen')) throw new Error('Results are locked');
+      (d.results[r.sample_id] = d.results[r.sample_id] || {})[r.test_id] = Object.assign({}, r, { updated_by: me?.id, updated_at: new Date().toISOString() });
+      save(); return r;
+    },
+    async deleteResult(id, tid) { const d = load(); if (d.results[id]) delete d.results[id][tid]; save(); },
+    async events(id) { return clone(load().events.filter(e => e.sample_id === id)); },
+    async addEvent(sample_id, action, note) { load().events.push({ sample_id, action, note, user_id: me?.id, created_at: new Date().toISOString() }); save(); },
+    async uploadPhoto(id, blob) { return await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(blob); }); },
+    async photoUrls(paths) { return Object.fromEntries(paths.map(p => [p, p])); },
+    async removePhoto() { },
+    subscribe() { return () => { }; },
+    onAuth() { },
+    hasData() { return load().samples.length > 0; },
+    seed() { seedDemo(load()); save(); },
+  };
+  return api;
+}
+
+/* demo only: about 60 days of realistic samples so reports have data */
+function seedDemo(d) {
+  const rnd = (a, b) => a + Math.random() * (b - a), pick = a => a[Math.floor(Math.random() * a.length)];
+  const items = ['25 mm knitted elastic, black', '32 mm woven elastic, white', '12 mm picot elastic, nude', '40 mm waistband, navy', '8 mm strap elastic, pink', '18 mm plush back, grey', '55 mm jacquard waistband, red'];
+  const codes = ['AATCC', 'PVH_CK', 'WALMART', 'PENTI', 'VS', 'ISO', 'POLO'];
+  const ppl = Object.keys(d.people);
+  const sup = 'demo-supervisor', head = 'demo-head';
+  const valFor = (t, req, bad) => {
+    switch (t.kind) {
+      case 'claim': case 'pair': {
+        const base = { weight: 12, width: 25, ext: 160, picks: 30, hand: 120 }[t.id.split('__').pop()] ?? (t.unit === 'lbs' ? 3 : t.unit === 'g/m' ? 12 : t.unit === 'mm' ? 25 : 100);
+        req.claim = base; const L = limits(t, req) || { min: base * 0.9, max: base * 1.1 };
+        const mid = (L.min + L.max) / 2, span = (L.max - L.min) / 2;
+        const v = r3(bad ? L.max + span * 0.3 : mid + rnd(-0.7, 0.7) * span);
+        return t.kind === 'pair' ? [r3(v - span * 0.4), r3(v + span * 0.2)] : v;
+      }
+      case 'range': return r3(bad ? (num(req.min) ?? -5) - 1.2 : rnd(num(req.min) ?? -2, num(req.max) ?? 1) * 0.6);
+      case 'min': return r3(bad ? (num(req.min) ?? 80) - 4 : (num(req.min) ?? 85) + rnd(1, 9));
+      case 'max': return r3((num(req.max) ?? 5) - 1);
+      case 'grade': return bad ? '3' : pick(['4', '4-5', '4-5', '5']);
+      case 'stain': return Array(6).fill(0).map(() => (bad ? pick(['3', '3-4']) : pick(['4-5', '5', '4-5'])));
+      case 'eval': return bad ? 'Not satisfactory' : 'Satisfactory';
+      default: return r3(rnd(20, 60));
+    }
+  };
+  const stages = Object.keys(STAGES);
+  for (let i = 0; i < 64; i++) {
+    const days = Math.floor(Math.pow(Math.random(), 1.3) * 60);
+    const rec = new Date(Date.now() - days * 864e5 - rnd(0, 8) * 36e5);
+    const stage = pick(stages), tape = STAGES[stage].tape, fmtCode = tape ? 'TAPE' : pick(codes);
+    const f = tape ? { label: 'Tape Setting', buyer: '', testedBy: 'Laboratory Supervisor', style: 'tape', sections: METHODS.filter(m => m.code === (Math.random() < 0.7 ? 'TAPE_ASTM' : 'TAPE_ISO')) } : TEMPLATES[fmtCode];
+    const used = new Set();
+    const sections = (STAGES[stage].pick ? f.sections.slice(4, 7) : f.sections).map(m => snapMethod(m, used));
+    const s = {
+      id: uid(), report_no: `NAE-LAB-${String(rec.getFullYear()).slice(2)}-${String(++d.seq).padStart(5, '0')}`,
+      stage, sample_type: STAGES[stage].type, template_code: fmtCode, buyer_name: f.buyer || pick(['Decathlon', 'H&M', 'Inditex']), customer_name: pick(['Delta Garments', 'Nile Apparel', 'Ismailia Knit', 'Canal Textiles']),
+      job_po: STAGES[stage].job === 'none' ? '' : 'PO-' + (4400 + i), reference_no: 'REF-' + (900 + i), item_description: pick(items), color: '',
+      priority: Math.random() < 0.15 ? 'Urgent' : 'Normal', due_date: null, notes: '', params: {}, photos: [],
+      tests: { sections, testedBy: f.testedBy, gradeDecimal: !!f.gradeDecimal, style: f.style || '', formatLabel: f.label },
+      received_by: pick(ppl), received_at: rec.toISOString(), status: 'received',
+    };
+    const age = days;
+    const stageDone = age > 3 ? 'approved' : age > 1 ? pick(['approved', 'submitted', 'testing']) : pick(['testing', 'received']);
+    const badTests = Math.random() < 0.22 ? 1 + Math.floor(Math.random() * 2) : 0;
+    const rows = sections.flatMap(x => x.tests), res = {};
+    if (stageDone !== 'received') {
+      const badIdx = new Set(Array(badTests).fill(0).map(() => Math.floor(Math.random() * rows.length)));
+      rows.forEach((t, ix) => {
+        if (stageDone === 'testing' && ix > rows.length / 2) return;
+        const req = clone(t.req || {}); const value = valFor(t, req, badIdx.has(ix));
+        res[t.id] = { sample_id: s.id, test_id: t.id, req, value, verdict: evaluate(t, req, value), override: null, comment: '', updated_by: s.received_by, updated_at: rec.toISOString() };
+      });
+    }
+    s.status = stageDone;
+    if (['submitted', 'approved'].includes(stageDone)) {
+      const ov = overallOf(rows, res); s.overall = ov; s.summary = summaryOf(sections, res);
+      s.tested_by = sup; s.tested_at = new Date(rec.getTime() + rnd(4, 30) * 36e5).toISOString();
+      if (stageDone === 'approved') { s.approved_by = head; s.approved_at = new Date(new Date(s.tested_at).getTime() + rnd(1, 20) * 36e5).toISOString(); }
+    }
+    d.samples.push(s); d.results[s.id] = res;
+    d.events.push({ sample_id: s.id, action: 'Received', note: STAGES[stage].label, user_id: s.received_by, created_at: s.received_at });
+  }
+}
+function summaryOf(sections, R) {
+  const rows = sections.flatMap(sec => sec.tests.map(t => ({ t, label: sec.title + (sec.tests.length > 1 || t.name !== sec.title ? ' – ' + t.name : '') })));
+  const v = rows.map(x => finalVerdict(R[x.t.id]));
+  return { total: rows.length, pass: v.filter(x => x === 'PASS').length, fail: v.filter(x => x === 'FAIL').length, data: v.filter(x => x === 'DATA').length,
+    fails: rows.filter(x => finalVerdict(R[x.t.id]) === 'FAIL').map(x => x.label) };
+}
+
+/* --------------------------- buyer formats -------------------------- */
+async function loadFormats() {
+  const [rows, mrows] = await Promise.all([API.formats().catch(() => []), API.methods().catch(() => [])]);
+  const F = {};
+  Object.entries(TEMPLATES).forEach(([k, t]) => (F[k] = Object.assign(clone(t), { code: k, builtin: true, active: true })));
+  rows.forEach(r => (F[r.code] = Object.assign({}, r.data, { code: r.code, label: r.label, active: r.active !== false, custom: true, builtin: !!TEMPLATES[r.code] })));
+  S.formats = F;
+  const Mx = {};
+  METHODS.forEach(m => (Mx[m.code] = Object.assign(clone(m), { builtin: true, active: true })));
+  mrows.forEach(r => (Mx[r.code] = Object.assign({}, r.data, { code: r.code, title: r.data.title || r.name, active: r.active !== false, custom: true, builtin: METHODS.some(m => m.code === r.code) })));
+  S.methods = Mx;
+}
+
+/* ----------------------------- routing ----------------------------- */
+const routes = [
+  [/^#?\/?$/, viewDashboard],
+  [/^#\/new$/, viewReceive],
+  [/^#\/s\/([\w-]+)$/, viewSample],
+  [/^#\/r\/([\w-]+)$/, viewReport],
+  [/^#\/reports$/, viewReports],
+  [/^#\/formats$/, viewFormats],
+  [/^#\/format\/([\w-]+)$/, viewFormatEdit],
+  [/^#\/methods$/, viewMethods],
+  [/^#\/method\/([\w-]+)$/, viewMethodEdit],
+  [/^#\/users$/, viewUsers],
+  [/^#\/account$/, viewAccount],
+];
+async function router() {
+  if (S.unsub) { S.unsub(); S.unsub = null; }
+  if (!S.user) return viewLogin();
+  const h = location.hash || '#/';
+  for (const [re, fn] of routes) {
+    const m = h.match(re);
+    if (m) { window.scrollTo(0, 0); setNav(h); try { await fn(...m.slice(1)); } catch (e) { console.error(e); page(`<div class="card bad">${esc(errMsg(e))}</div>`); } return; }
+  }
+  location.hash = '#/';
+}
+function setNav(h) {
+  const key = h.startsWith('#/s/') || h.startsWith('#/r/') ? '#/' : h.startsWith('#/format') ? '#/formats' : h.startsWith('#/method') ? '#/methods' : h;
+  $$('.nav a').forEach(a => a.classList.toggle('on', a.getAttribute('href') === key));
+}
+
+const ICON = {
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  chart: '<path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/>',
+  doc: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>',
+  users: '<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M17 11a3 3 0 1 0 0-6M22 21a6 6 0 0 0-5-6"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  flask: '<path d="M9 3h6M10 3v6l-5.5 9.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3M7.5 15h9"/>',
+};
+const ic = n => `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true">${ICON[n]}</svg>`;
+
+function shell() {
+  document.body.innerHTML = `
+  ${DEMO ? '<div class="demo">Demo mode – data stays in this browser only.</div>' : ''}
+  <header class="top">
+    <a href="#/" class="brand"><img src="${esc(MARK)}" alt=""><span><b>NATURUB</b><small>Laboratory · Test Results</small></span></a>
+    <nav class="nav">
+      <a href="#/">${ic('list')}<span>Samples</span></a>
+      ${can('receive') ? `<a href="#/new">${ic('plus')}<span>Receive</span></a>` : ''}
+      ${can('reports') ? `<a href="#/reports">${ic('chart')}<span>Reports</span></a>` : ''}
+      ${can('formats') ? `<a href="#/formats" class="wide-only">${ic('doc')}<span>Buyers</span></a><a href="#/methods" class="wide-only">${ic('flask')}<span>Methods</span></a>` : ''}
+      ${can('users') ? `<a href="#/users" class="wide-only">${ic('users')}<span>Users</span></a>` : ''}
+      <a href="#/account" class="me">${ic('user')}<span><span class="wide-only">${esc(S.profile?.full_name || '')}</span><span class="narrow-only">More</span><small class="wide-only">${esc(ROLE_LABEL[S.profile?.role] || '')}</small></span></a>
+    </nav>
+  </header>
+  <main id="app"></main>
+  <div id="toast" class="toast"></div>`;
+}
+const page = html => { const a = $('#app'); a.oninput = a.onchange = a.onclick = null; a.innerHTML = html; };
+
+/* ------------------------------ login ------------------------------ */
+function viewLogin() {
+  document.body.innerHTML = `
+  <div class="login">
+    <div class="login-art"><div class="stripes"><i></i><i></i><i></i></div></div>
+    <div class="login-card">
+      <img src="${esc(LOGO)}" alt="Naturub" class="login-logo">
+      <h1>Laboratory Test Results</h1>
+      <p class="muted">${esc(CFG.COMPANY || '')}</p>
+      ${DEMO ? `
+        <p class="muted small">Demo – choose a role to try the app.</p>
+        <div class="roles">${Object.entries(ROLE_LABEL).map(([k, v]) => `<button class="btn" data-role="${k}">${v}</button>`).join('')}</div>`
+      : `
+        <form id="lf">
+          <label>E-mail<input name="email" type="email" autocomplete="username" required></label>
+          <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+          <button class="btn primary wide">Sign in</button>
+          <button type="button" class="link" id="forgot">Forgot password?</button>
+        </form>`}
+      <div id="lerr" class="err"></div>
+    </div>
+  </div><div id="toast" class="toast"></div>`;
+  if (DEMO) {
+    $$('[data-role]').forEach(b => b.onclick = async () => { S.user = await API.signIn(b.dataset.role); await afterLogin(); });
+  } else {
+    $('#lf').onsubmit = async e => {
+      e.preventDefault(); const f = new FormData(e.target);
+      try { S.user = await API.signIn(f.get('email'), f.get('password')); await afterLogin(); }
+      catch (er) { $('#lerr').textContent = errMsg(er); }
+    };
+    $('#forgot').onclick = async () => {
+      const em = $('[name=email]').value; if (!em) return ($('#lerr').textContent = 'Type your e-mail first');
+      try { await API.resetPassword(em); toast('Password reset e-mail sent'); } catch (er) { $('#lerr').textContent = errMsg(er); }
+    };
+  }
+}
+
+async function afterLogin() {
+  const people = await API.profiles();
+  S.people = Object.fromEntries(people.map(p => [p.id, p]));
+  S.profile = S.people[S.user.id];
+  if (!S.profile || S.profile.active === false) { await API.signOut(); S.user = null; viewLogin(); $('#lerr').textContent = 'Your account is not active. Ask the lab administrator.'; return; }
+  if (DEMO && !API.hasData()) API.seed();
+  await loadFormats();
+  F.tab = can('approve') ? 'submitted' : 'open';
+  shell(); router();
+}
+
+/* ---------------------------- dashboard ---------------------------- */
+const F = { tab: 'open', stage: '', q: '' };
+async function viewDashboard() {
+  if (S.unsub) { S.unsub(); S.unsub = null; }
+  page('<div class="loading">Loading…</div>');
+  const list = await API.listSamples();
+  const today = new Date().toDateString();
+  const k = {
+    today: list.filter(s => new Date(s.received_at).toDateString() === today).length,
+    open: list.filter(s => OPEN.includes(s.status)).length,
+    submitted: list.filter(s => s.status === 'submitted').length,
+    approved: list.filter(s => s.status === 'approved' && s.approved_at && new Date(s.approved_at).getMonth() === new Date().getMonth() && new Date(s.approved_at).getFullYear() === new Date().getFullYear()).length,
+  };
+  const tabs = { open: 'Open', submitted: 'Awaiting approval', approved: 'Approved', all: 'All' };
+  const stageCount = Object.fromEntries(Object.keys(STAGES).map(st => [st, list.filter(s => s.stage === st && OPEN.includes(s.status)).length]));
+  const draw = () => {
+    const q = F.q.trim().toLowerCase();
+    const rows = list.filter(s =>
+      (F.tab === 'all' || (F.tab === 'open' ? OPEN.includes(s.status) : s.status === F.tab)) &&
+      (!F.stage || s.stage === F.stage) &&
+      (!q || [s.report_no, s.job_po, s.reference_no, s.item_description, s.buyer_name, s.customer_name, s.color].join(' ').toLowerCase().includes(q)));
+    $('#list').innerHTML = rows.length ? rows.slice(0, 200).map(card).join('') : '<div class="empty">No samples here.</div>';
+    $('#cnt').textContent = rows.length + ' sample' + (rows.length === 1 ? '' : 's');
+    $$('[data-stage]').forEach(b => b.classList.toggle('on', b.dataset.stage === F.stage));
+  };
+  page(`
+    <div class="hello"><div><h1>Good ${new Date().getHours() < 12 ? 'morning' : new Date().getHours() < 17 ? 'afternoon' : 'evening'}, ${esc((S.profile.full_name || '').split(' ')[0])}</h1>
+      <p class="muted">${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</p></div>
+      ${can('receive') ? `<a class="btn primary" href="#/new">${ic('plus')} Receive sample</a>` : ''}</div>
+    <div class="kpis">
+      <div class="kpi"><span class="kdot b"></span><b>${k.today}</b><span>Received today</span></div>
+      <div class="kpi"><span class="kdot t"></span><b>${k.open}</b><span>Open / in testing</span></div>
+      <div class="kpi"><span class="kdot w"></span><b>${k.submitted}</b><span>Awaiting approval</span></div>
+      <div class="kpi"><span class="kdot g"></span><b>${k.approved}</b><span>Approved this month</span></div>
+    </div>
+    <div class="stagebar">${Object.entries(STAGES).map(([st, v]) => `<button data-stage="${st}" class="stg stage-${st}"><b>${stageCount[st]}</b><span>${v.label}</span></button>`).join('')}</div>
+    <div class="toolbar">
+      <div class="tabs">${Object.entries(tabs).map(([k2, v]) => `<button data-tab="${k2}" class="${F.tab === k2 ? 'on' : ''}">${v}</button>`).join('')}</div>
+      <div class="filters">
+        <input id="fq" type="search" placeholder="Search report no, PO, reference, item, buyer…" value="${esc(F.q)}">
+        <button class="btn" id="csv">Export CSV</button>
+      </div>
+    </div>
+    <div class="row-between"><span class="muted small" id="cnt"></span>${F.stage ? '<button class="link" id="clrst">Show all stages</button>' : ''}</div>
+    <div id="list" class="list"></div>`);
+  $$('[data-tab]').forEach(b => b.onclick = () => { F.tab = b.dataset.tab; $$('[data-tab]').forEach(x => x.classList.toggle('on', x === b)); draw(); });
+  $$('[data-stage]').forEach(b => b.onclick = () => { F.stage = F.stage === b.dataset.stage ? '' : b.dataset.stage; viewDashboard(); });
+  $('#clrst') && ($('#clrst').onclick = () => { F.stage = ''; viewDashboard(); });
+  $('#fq').oninput = e => { F.q = e.target.value; draw(); };
+  $('#csv').onclick = () => downloadCsv(`lab-samples-${new Date().toISOString().slice(0, 10)}.csv`, sampleCsvRows(list));
+  draw();
+  S.unsub = API.subscribe(() => { if ((location.hash || '#/') === '#/') viewDashboard(); });
+}
+
+function card(s) {
+  const st = STATUS[s.status];
+  const late = s.due_date && OPEN.includes(s.status) && new Date(s.due_date) < new Date(new Date().toDateString());
+  return `<a class="scard sl-${s.stage}" href="#/s/${s.id}">
+    <div class="row-between"><b class="rno">${esc(s.report_no)}</b><span class="badge ${st.cls}">${st.label}</span></div>
+    <div class="sub">${esc(s.item_description || '')}</div>
+    <div class="chips"><span class="chip stage-${s.stage}">${esc(STAGES[s.stage]?.label)}</span>
+      <span class="chip">${esc(s.buyer_name || S.formats[s.template_code]?.label || '')}</span>
+      ${s.priority === 'Urgent' ? '<span class="chip urgent">Urgent</span>' : ''}
+      ${late ? '<span class="chip urgent">Overdue</span>' : ''}
+      ${s.overall ? `<span class="v v-${s.overall}">${s.overall}</span>` : ''}</div>
+    <div class="muted small">${s.job_po ? 'Job ' + esc(s.job_po) + ' · ' : ''}${s.reference_no ? 'Ref ' + esc(s.reference_no) + ' · ' : ''}${fmtDT(s.received_at)}${s.due_date ? ' · Due ' + fmtDate(s.due_date) : ''}</div>
+  </a>`;
+}
+
+function sampleCsvRows(list) {
+  const cols = ['report_no', 'stage', 'sample_type', 'buyer_name', 'customer_name', 'job_po', 'reference_no', 'item_description', 'color', 'priority', 'due_date', 'status', 'overall', 'received_at', 'tested_at', 'approved_at'];
+  return [cols, ...list.map(s => cols.map(c => (c === 'stage' ? STAGES[s.stage]?.label : s[c])))];
+}
+function downloadCsv(name, rows) {
+  const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const csv = rows.map(r => r.map(q).join(',')).join('\r\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv' }));
+  a.download = name; document.body.appendChild(a); a.click(); a.remove();
+}
+
+/* ------------------------- receive a sample ------------------------ */
+function viewReceive() {
+  if (!can('receive')) { location.hash = '#/'; return; }
+  const fmts = Object.values(S.formats).filter(f => f.active !== false && !f.stage);
+  page(`
+  <h1>Receive sample</h1>
+  <form id="rf" class="form">
+    <section class="card">
+      <h2 class="step"><span>1</span>Received from</h2>
+      <div class="stages">${Object.entries(STAGES).map(([k, v], i) => `<label class="stagebtn"><input type="radio" name="stage" value="${k}" ${i === 0 ? 'checked' : ''}><span class="stage-${k}">${v.label}</span></label>`).join('')}</div>
+    </section>
+    <section class="card">
+      <h2 class="step"><span>2</span>Sample details</h2>
+      <div class="grid2">
+        <label>Sample / Production<select name="sample_type"><option>Sample</option><option>Production</option></select></label>
+        <label id="fmtwrap">Buyer<select name="template_code">${fmts.map(f => `<option value="${esc(f.code)}">${esc(f.label)}</option>`).join('')}</select></label>
+        <label>Buyer name<input name="buyer_name"></label>
+        <label>Customer name<input name="customer_name"></label>
+        <label id="jobwrap">Job / PO number <em class="reqstar">*</em><input name="job_po"></label>
+        <label id="refwrap">Reference / Format no. <em class="reqstar">*</em><input name="reference_no"></label>
+        <label class="span2">Item description<input name="item_description" required placeholder="e.g. 25 mm knitted elastic, black"></label>
+        <label>Color<input name="color"></label>
+        <label>Priority<select name="priority"><option>Normal</option><option>Urgent</option></select></label>
+        <label>Due date<input name="due_date" type="date"></label>
+        <label class="span2">Notes<textarea name="notes" rows="2"></textarea></label>
+      </div>
+    </section>
+    <section class="card">
+      <div class="row-between"><h2 class="step"><span>3</span>Test methods requested</h2><span class="pill" id="tcount"></span></div>
+      <p class="hint" id="thint"></p>
+      <div id="tpick"></div>
+      <details class="extra" id="xwrap"><summary>+ Add more test methods</summary><div id="xpick"></div></details>
+    </section>
+    <div class="actions"><a class="btn" href="#/">Cancel</a><button class="btn primary">Save & start testing</button></div>
+  </form>`);
+  const f = $('#rf');
+  const curStage = () => f.querySelector('[name=stage]:checked').value;
+  const lines = mLines;
+  const drawTests = () => {
+    const st = STAGES[curStage()];
+    if (st.tape) {
+      $('#thint').textContent = 'Tape setting: stretchability only. The tolerance is fixed for every buyer – ASTM D4964 ±5% of the claim, ISO 20932 ±10% of the claim.';
+      const tm = Object.values(S.methods).filter(m => m.stage === 'tape_setting' && m.active !== false);
+      $('#tpick').innerHTML = `<div class="checks">${tm.map((m, i) => `<label class="chk mchk"><input type="checkbox" name="tp" value="${esc(m.code)}" ${i ? '' : 'checked'}><span><b>${esc(m.title)}</b> <small>[${esc(m.method)}]</small><br><small class="muted">${esc(reqText(m.tests[0], m.tests[0].req, false))}</small></span></label>`).join('')}</div>`;
+      $('#xwrap').hidden = true;
+    } else {
+      const t = S.formats[f.template_code.value];
+      f.buyer_name.value = t.buyer || '';
+      $('#thint').textContent = st.pick ? 'Extra duty: tick only the test methods asked for in the request.' : 'All test methods of this buyer are ticked – untick any that were not requested.';
+      let prev = '';
+      $('#tpick').innerHTML = t.sections.length ? `<div class="checks">${t.sections.map((m, i) => { const head = m.cat && m.cat !== prev ? `<b class="catlbl full">${esc(m.cat)}</b>` : ''; prev = m.cat;
+        return head + `<label class="chk mchk"><input type="checkbox" name="t" value="${i}" ${st.pick ? '' : 'checked'}><span><b>${esc(m.title)}</b> <small>[${esc(m.method)}]</small>${lines(m) ? `<br><small class="muted">${lines(m)}</small>` : ''}</span></label>`; }).join('')}</div>`
+        : '<p class="muted">This buyer has no fixed test methods – pick them below.</p>';
+      $('#xwrap').hidden = false;
+      $('#xpick').innerHTML = methodChecklist('x', m => !m.stage);
+      $('#xwrap').open = st.pick || !t.sections.length;
+    }
+    upd();
+  };
+  const drawStage = () => {
+    const st = STAGES[curStage()];
+    f.sample_type.value = st.type;
+    $('#fmtwrap').hidden = !!st.tape;
+    if (st.tape) f.buyer_name.value = '';
+    $('#jobwrap').hidden = st.job === 'none';
+    const req = st.job === 'required';
+    f.job_po.required = f.reference_no.required = req;
+    $$('em.reqstar', f).forEach(e => (e.hidden = !req));
+    drawTests();
+  };
+  const upd = () => { const n = $$('input[name=t]:checked, input[name=x]:checked, input[name=tp]:checked', f).length; $('#tcount').textContent = n + ' method' + (n === 1 ? '' : 's') + ' selected'; };
+  f.addEventListener('change', e => { if (['t', 'x', 'tp'].includes(e.target.name)) upd(); });
+  f.template_code.onchange = drawTests;
+  $$('[name=stage]', f).forEach(r => r.onchange = drawStage);
+  drawStage();
+
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const fd = new FormData(f), stage = fd.get('stage'), st = STAGES[stage];
+    const t = st.tape ? { code: 'TAPE', label: 'Tape Setting', testedBy: 'Laboratory Supervisor', gradeDecimal: false, style: 'tape', sections: [] } : S.formats[fd.get('template_code')];
+    const chosen = st.tape ? fd.getAll('tp').map(c => S.methods[c])
+      : [...fd.getAll('t').map(i => t.sections[+i]), ...fd.getAll('x').map(c => S.methods[c])];
+    if (!chosen.length) return toast('Select at least one test method', true);
+    const used = new Set(), sections = chosen.map(m => snapMethod(m, used));
+    const params = {};
+    sections.forEach(s => (s.params || []).forEach(p => { if (p.def) (params[s.id] = params[s.id] || {})[p.key] = p.def; }));
+    const btn = f.querySelector('button.primary'); btn.disabled = true;
+    try {
+      const s = await API.createSample({
+        stage, sample_type: fd.get('sample_type'), template_code: t.code,
+        buyer_name: fd.get('buyer_name'), customer_name: fd.get('customer_name'), job_po: st.job === 'none' ? null : fd.get('job_po'),
+        reference_no: fd.get('reference_no'), item_description: fd.get('item_description'), color: fd.get('color'),
+        priority: fd.get('priority'), due_date: fd.get('due_date') || null, notes: fd.get('notes'),
+        tests: { sections, testedBy: t.testedBy, gradeDecimal: !!t.gradeDecimal, style: t.style || '', formatLabel: t.label }, params,
+      });
+      await API.addEvent(s.id, 'Received', st.label);
+      toast('Sample ' + s.report_no + ' received');
+      location.hash = '#/s/' + s.id;
+    } catch (er) { toast(errMsg(er), true); btn.disabled = false; }
+  };
+}
+
+/* ------------------------- test result entry ----------------------- */
+async function viewSample(id) {
+  page('<div class="loading">Loading…</div>');
+  const [s, res, ev] = await Promise.all([API.getSample(id), API.results(id), API.events(id)]);
+  const R = Object.fromEntries(res.map(r => [r.test_id, r]));
+  const dec = s.tests.gradeDecimal;
+  const ensure = t => { if (!R[t.id]) R[t.id] = { sample_id: id, test_id: t.id, req: clone(t.req || {}), value: null, verdict: null, override: null, comment: '' }; return R[t.id]; };
+  allRows(s).forEach(ensure);
+  const editable = OPEN.includes(s.status) && can('enter');
+  const editReq = editable && can('edit_req');
+  const st = STATUS[s.status];
+  const findRow = tid => { for (const sec of s.tests.sections) { const i = sec.tests.findIndex(t => t.id === tid); if (i > -1) return { sec, i, t: sec.tests[i] }; } return {}; };
+
+  const valueInput = t => {
+    const v = R[t.id].value, a = `data-t="${t.id}" ${editable ? '' : 'disabled'}`;
+    switch (t.kind) {
+      case 'grade': return gradeSel(v, `${a} data-v="v" class="big"`, dec);
+      case 'stain': return `<div class="stain">${STAIN.map((f, i) => `<label>${f}${gradeSel(Array.isArray(v) ? v[i] : '', `${a} data-v="${i}"`, dec)}</label>`).join('')}</div>`;
+      case 'eval': return `<div class="seg">${['Satisfactory', 'Not satisfactory'].map(o => `<label><input type="radio" name="ev-${t.id}" ${a} data-v="v" value="${o}" ${v === o ? 'checked' : ''}><span>${o}</span></label>`).join('')}</div>`;
+      case 'pair': return `<div class="pair"><input ${a} data-v="0" inputmode="decimal" placeholder="from" value="${esc(Array.isArray(v) ? v[0] ?? '' : '')}"><span>–</span><input ${a} data-v="1" inputmode="decimal" placeholder="to (optional)" value="${esc(Array.isArray(v) ? v[1] ?? '' : '')}"><em>${esc(t.unit)}</em></div>`;
+      case 'data': return `<div class="unitin"><input ${a} data-v="v" class="big" placeholder="Result" value="${esc(v ?? '')}"><em>${esc(t.unit)}</em></div>`;
+      default: return `<div class="unitin"><input ${a} data-v="v" class="big" inputmode="decimal" placeholder="Result" value="${esc(v ?? '')}"><em>${esc(t.unit)}</em></div>`;
+    }
+  };
+  const needReq = t => ['claim'].includes(t.kind) && num(R[t.id].req?.claim) === null && (effTol(R[t.id].req) !== null || R[t.id].req?.auto);
+  const testRow = t => {
+    const r = R[t.id], fv = finalVerdict(r), hasReq = !['eval', 'data'].includes(t.kind);
+    return `<div class="trow" id="row-${t.id}">
+      <div class="thead"><div><b id="nm-${t.id}">${esc(t.name)}</b> <small id="mt-${t.id}">[${esc(t.method)}]${t.unit ? ' (' + esc(t.unit) + ')' : ''}</small></div>
+        <span class="v ${fv ? 'v-' + fv : 'v-none'}" id="vd-${t.id}">${fv || '—'}</span></div>
+      <div class="req"><span class="muted">Requirement</span> <span id="rq-${t.id}">${esc(reqText(t, r.req, dec))}</span>
+        ${editReq ? `<button type="button" class="link" data-act="edit" data-t="${t.id}">Edit</button><button type="button" class="link bad" data-act="remove" data-t="${t.id}">Remove</button>` : ''}</div>
+      ${editReq ? `<div class="reqed ${needReq(t) ? 'open' : ''}" id="re-${t.id}">
+        ${hasReq ? `<div class="grid3">${reqFields(t, r.req, `data-t="${t.id}"`, dec)}</div>` : ''}
+        <details><summary>Test details (name, method, unit, result type)</summary><div class="grid2">${defFields(t, `data-t="${t.id}"`)}</div>
+          <button type="button" class="link bad" data-act="remove" data-t="${t.id}">Remove this test</button></details>
+      </div>` : ''}
+      <div class="val">${valueInput(t)}</div>
+      <div class="more">
+        <input data-t="${t.id}" data-f2="comment" placeholder="Comment" value="${esc(r.comment || '')}" ${editable ? '' : 'disabled'}>
+        ${can('submit') ? `<select data-t="${t.id}" data-f2="override" ${editable ? '' : 'disabled'} title="Override the automatic verdict"><option value="">Auto verdict</option>${['PASS', 'FAIL', 'DATA'].map(o => `<option ${r.override === o ? 'selected' : ''}>${o}</option>`).join('')}</select>` : ''}
+      </div>
+      <div class="saved muted small" id="sv-${t.id}">${r.updated_at ? 'Saved ' + fmtDT(r.updated_at) + (who(r.updated_by) ? ' · ' + esc(who(r.updated_by)) : '') : ''}</div>
+    </div>`;
+  };
+  const secHtml = sec => `
+    <section class="card sec" id="sec-${sec.id}">
+      <div class="sechead"><div>${sec.cat ? `<span class="catlbl">${esc(sec.cat)}</span>` : ''}<h2>${esc(sec.title)} ${sec.method ? `<small>[${esc(sec.method)}]</small>` : ''}</h2></div>
+        ${editReq ? `<div><button type="button" class="link" data-act="secedit" data-sec="${sec.id}">Edit conditions</button><button type="button" class="link bad" data-act="delsec" data-sec="${sec.id}">Remove method</button></div>` : ''}</div>
+      ${editReq ? `<div class="secedit" id="se-${sec.id}">
+        <div class="grid2"><label>Test method name<input data-sec="${sec.id}" data-sd="title" value="${esc(sec.title)}"></label><label>Standard<input data-sec="${sec.id}" data-sd="method" value="${esc(sec.method || '')}"></label></div>
+        <p class="muted small">Test conditions</p>
+        ${(sec.params || []).map(p => `<div class="condrow"><input data-sec="${sec.id}" data-pl="${p.key}" value="${esc(p.label)}"><button type="button" class="link bad" data-act="delcond" data-sec="${sec.id}" data-key="${p.key}">Remove</button></div>`).join('')}
+        <button type="button" class="btn small" data-act="addcond" data-sec="${sec.id}">+ Add condition</button>
+      </div>` : ''}
+      ${(sec.params || []).length ? `<div class="params">${sec.params.map(p => `<label>${esc(p.label)}<input data-sec="${sec.id}" data-p="${p.key}" value="${esc(s.params?.[sec.id]?.[p.key] ?? '')}" ${editable ? '' : 'disabled'}></label>`).join('')}</div>` : ''}
+      ${sec.tests.map(testRow).join('')}
+      ${editReq ? `<button type="button" class="btn addbtn" data-act="addtest" data-sec="${sec.id}">+ Add test${/stretch|elong/i.test(sec.id + sec.title + (sec.cat || '')) && !sec.code?.startsWith('TAPE') ? ' (modulus point, recovery time…)' : /laund|care|appear|dimens/i.test(sec.id + sec.title + (sec.cat || '')) ? ' (appearance item, shrinkage…)' : ''}</button>` : ''}
+    </section>`;
+
+  page(`
+  <div class="row-between"><a href="#/" class="link">← Samples</a><a class="btn" href="#/r/${id}">${ic('doc')} View / print report</a></div>
+  <div class="card head">
+    <div class="row-between"><div><span class="muted small">${esc(s.tests.formatLabel || S.formats[s.template_code]?.label || '')}</span><h1>${esc(s.report_no)}</h1></div><span class="badge ${st.cls}">${st.label}</span></div>
+    <div class="chips"><span class="chip stage-${s.stage}">${esc(STAGES[s.stage].label)}</span><span class="chip">${esc(s.sample_type)}</span>
+      ${s.priority === 'Urgent' ? '<span class="chip urgent">Urgent</span>' : ''}${s.overall ? `<span class="v v-${s.overall}">${s.overall}</span>` : ''}</div>
+    <dl class="info">
+      <dt>Buyer</dt><dd>${esc(s.buyer_name)}</dd><dt>Customer</dt><dd>${esc(s.customer_name)}</dd>
+      ${s.job_po || STAGES[s.stage].job !== 'none' ? `<dt>Job / PO</dt><dd>${esc(s.job_po)}</dd>` : ''}<dt>Reference</dt><dd>${esc(s.reference_no)}</dd>
+      <dt>Item</dt><dd>${esc(s.item_description)}</dd><dt>Color</dt><dd>${esc(s.color)}</dd>
+      <dt>Received</dt><dd>${fmtDT(s.received_at)} ${who(s.received_by) ? '· ' + esc(who(s.received_by)) : ''}</dd>
+      <dt>Due</dt><dd>${fmtDate(s.due_date)}</dd>
+    </dl>
+    ${s.notes ? `<p class="note">${esc(s.notes)}</p>` : ''}
+    ${s.status === 'returned' && s.return_note ? `<div class="alert">Returned by Head of Lab: ${esc(s.return_note)}</div>` : ''}
+    <div class="progress"><div id="pbar"></div></div><div class="muted small" id="ptext"></div>
+  </div>
+  <div id="secs">${s.tests.sections.map(secHtml).join('')}</div>
+  ${editReq ? '<button type="button" class="btn addbtn big" data-act="addmethod">+ Add test method</button>' : ''}
+  <section class="card">
+    <h2>Tested specimens (photos)</h2>
+    <div class="photos" id="photos"></div>
+    ${editable ? '<label class="btn"><input type="file" accept="image/*" capture="environment" id="ph" hidden multiple> + Add photo</label>' : ''}
+  </section>
+  <section class="card">
+    <h2>Remarks</h2>
+    <textarea id="remarks" rows="3" ${editable ? '' : 'disabled'}>${esc(s.remarks || '')}</textarea>
+  </section>
+  <section class="card actions-card" id="acts"></section>
+  <section class="card"><h2>History</h2><ul class="hist">${ev.map(e => `<li><b>${esc(e.action)}</b>${e.note ? ' – ' + esc(e.note) : ''}<span class="muted small"> · ${fmtDT(e.created_at)} · ${esc(who(e.user_id))}</span></li>`).join('') || '<li class="muted">No history</li>'}</ul></section>
+  `);
+
+  const redrawSecs = () => { const y = window.scrollY; $('#secs').innerHTML = s.tests.sections.map(secHtml).join(''); window.scrollTo(0, y); progress(); };
+
+  /* --- progress & actions --- */
+  const progress = () => {
+    const rows = allRows(s);
+    const done = rows.filter(t => finalVerdict(R[t.id])).length;
+    $('#pbar').style.width = (rows.length ? 100 * done / rows.length : 0) + '%';
+    const ov = overallOf(rows, R);
+    $('#ptext').textContent = `${done} of ${rows.length} tests entered` + (ov ? ` · overall result: ${ov}` : '');
+    drawActions(rows.length && done === rows.length, ov);
+  };
+  const drawActions = (complete, ov) => {
+    const key = `${complete}|${ov}|${OPEN.includes(s.status) ? 'open' : s.status}`, box = $('#acts');
+    if (box.dataset.k === key) return;   // unchanged: keep the buttons (a tap may be in progress)
+    box.dataset.k = key;
+    let h = '';
+    if (OPEN.includes(s.status)) {
+      h = can('submit')
+        ? `<button class="btn primary" id="submit" ${complete ? '' : 'disabled'}>Submit for approval${ov ? ' · ' + ov : ''}</button>${complete ? '' : '<span class="muted small">Enter all results to submit.</span>'}`
+        : '<span class="muted">Results save automatically. A Lab Supervisor submits the report for approval.</span>';
+    } else if (s.status === 'submitted') {
+      h = can('approve')
+        ? `<button class="btn ok" id="approve">Approve report · ${esc(s.overall)}</button><button class="btn bad" id="ret">Return for correction</button>`
+        : `<span class="muted">Submitted by ${esc(who(s.tested_by))} on ${fmtDT(s.tested_at)} – waiting for the Head of the Laboratory.</span>`;
+    } else if (s.status === 'approved') {
+      h = `<span>Approved by <b>${esc(who(s.approved_by))}</b> on ${fmtDT(s.approved_at)}.</span>${can('reopen') ? '<button class="btn" id="reopen">Re-open</button>' : ''}`;
+    }
+    $('#acts').innerHTML = h;
+    $('#submit') && ($('#submit').onclick = async () => {
+      if (!await ask(`Submit ${s.report_no} for approval with overall result ${ov}? Results will be locked.`)) return;
+      await flushAll();
+      await changeStatus({ status: 'submitted', overall: ov, remarks: $('#remarks').value, summary: summaryOf(s.tests.sections, R), tests: s.tests }, 'Submitted for approval', ov);
+    });
+    $('#approve') && ($('#approve').onclick = async () => { if (await ask('Approve report ' + s.report_no + ' (' + s.overall + ')?')) await changeStatus({ status: 'approved' }, 'Approved', s.overall); });
+    $('#ret') && ($('#ret').onclick = async () => { const n = await ask('What needs to be corrected?', true); if (n) await changeStatus({ status: 'returned', return_note: n }, 'Returned', n); });
+    $('#reopen') && ($('#reopen').onclick = async () => { const n = await ask('Reason for re-opening?', true); if (n) await changeStatus({ status: 'testing' }, 'Re-opened', n); });
+  };
+  const changeStatus = async (patch, action, note) => {
+    try { await API.updateSample(id, patch); await API.addEvent(id, action, note); toast(action); viewSample(id); }
+    catch (er) { toast(errMsg(er), true); }
+  };
+
+  /* --- saving --- */
+  const timers = {}, pending = {};
+  let started = s.status !== 'received';
+  const markStarted = async () => { if (!started) { started = true; s.status = 'testing'; await API.updateSample(id, { status: 'testing' }); await API.addEvent(id, 'Testing started'); } };
+  const doSave = async tid => {
+    const r = R[tid]; if (!r) return;
+    const sv = $('#sv-' + tid); if (sv) sv.textContent = 'Saving…';
+    try {
+      const out = await API.saveResult({ sample_id: id, test_id: tid, req: r.req, value: r.value, verdict: r.verdict, override: r.override || null, comment: r.comment || null });
+      if ($('#sv-' + tid)) $('#sv-' + tid).textContent = 'Saved ' + fmtDT(out.updated_at || new Date());
+      await markStarted();
+    } catch (er) { if ($('#sv-' + tid)) $('#sv-' + tid).textContent = 'NOT saved: ' + errMsg(er); toast(errMsg(er), true); }
+  };
+  const save = tid => { clearTimeout(timers[tid]); pending[tid] = true; timers[tid] = setTimeout(() => { delete pending[tid]; doSave(tid); }, 600); };
+  const later = (key, fn) => { clearTimeout(timers[key]); timers[key] = setTimeout(() => fn().catch(er => toast(errMsg(er), true)), 700); };
+  const saveTests = () => later('_tests', () => API.updateSample(id, { tests: s.tests }));
+  const flushAll = () => Promise.all(Object.keys(pending).map(tid => { clearTimeout(timers[tid]); delete pending[tid]; return doSave(tid); }));
+
+  const recompute = tid => {
+    const { t } = findRow(tid), r = R[tid]; if (!t) return;
+    r.verdict = evaluate(t, r.req, r.value);
+    $('#rq-' + tid).textContent = reqText(t, r.req, dec);
+    const fv = finalVerdict(r), el = $('#vd-' + tid);
+    el.textContent = fv || '—'; el.className = 'v ' + (fv ? 'v-' + fv : 'v-none');
+    progress();
+  };
+  const redrawRow = tid => {
+    const { t } = findRow(tid), old = $('#row-' + tid); if (!t || !old) return;
+    old.outerHTML = testRow(t); $('#re-' + tid)?.classList.add('open'); recompute(tid);
+  };
+
+  const app = $('#app');
+  app.oninput = app.onchange = e => {
+    const el = e.target;
+    if (e.type === 'input' && (el.tagName === 'SELECT' || el.type === 'checkbox' || el.type === 'radio')) return;
+    if (el.id === 'remarks') return later('_r', () => API.updateSample(id, { remarks: el.value }));
+    const secId = el.dataset.sec;
+    if (secId) {
+      const sec = s.tests.sections.find(x => x.id === secId);
+      if (el.dataset.p) { const p = s.params || (s.params = {}); (p[secId] = p[secId] || {})[el.dataset.p] = el.value; return later('_p', () => API.updateSample(id, { params: s.params })); }
+      if (el.dataset.sd) { sec[el.dataset.sd] = el.value; if (e.type === 'change') redrawSecs(); return saveTests(); }
+      if (el.dataset.pl) { sec.params.find(p => p.key === el.dataset.pl).label = el.value; if (e.type === 'change') { redrawSecs(); $('#se-' + secId)?.classList.add('open'); } return saveTests(); }
+      return;
+    }
+    const tid = el.dataset.t; if (!tid) return;
+    const { t } = findRow(tid), r = R[tid];
+    if (el.dataset.f) {
+      const f = el.dataset.f;
+      r.req = { ...r.req };
+      if (f === 'auto') { r.req.auto = el.checked ? 'width' : null; if (!el.checked) r.req.tol = effTol({ ...r.req, auto: 'width' }) ?? r.req.tol; recompute(tid); redrawRow(tid); save(tid); return; }
+      r.req[f] = el.tagName === 'SELECT' ? el.value : (el.value === '' ? null : el.value);
+      if (f === 'claim' && r.req.auto === 'width') { const tolEl = $(`#re-${tid} [data-f="tol"]`); if (tolEl) tolEl.value = effTol(r.req) ?? ''; }
+    } else if (el.dataset.d) {
+      const f = el.dataset.d;
+      if (f === 'kind') {
+        if (t.kind === el.value) return;
+        t.kind = el.value; t.req = defaultReq(t.kind); r.req = clone(t.req); r.value = null; r.override = null;
+        saveTests(); redrawRow(tid); save(tid); return;
+      }
+      t[f] = el.value;
+      $('#nm-' + tid).textContent = t.name; $('#mt-' + tid).textContent = `[${t.method}]${t.unit ? ' (' + t.unit + ')' : ''}`;
+      saveTests(); recompute(tid); return;
+    } else if (el.dataset.f2) r[el.dataset.f2] = el.value || null;
+    else if (el.dataset.v !== undefined) {
+      if (t.kind === 'stain' || t.kind === 'pair') {
+        const arr = Array.isArray(r.value) ? [...r.value] : (t.kind === 'stain' ? Array(6).fill(null) : [null, null]);
+        arr[+el.dataset.v] = el.value === '' ? null : el.value; r.value = arr;
+      } else r.value = el.value === '' ? null : el.value;
+    }
+    recompute(tid); save(tid);
+  };
+  app.onclick = async e => {
+    const b = e.target.closest('[data-act]'); if (!b) return;
+    const act = b.dataset.act, tid = b.dataset.t, secId = b.dataset.sec;
+    const sec = secId && s.tests.sections.find(x => x.id === secId);
+    if (act === 'edit') $('#re-' + tid).classList.toggle('open');
+    if (act === 'secedit') $('#se-' + secId).classList.toggle('open');
+    if (act === 'remove') {
+      const { sec: sc, i, t } = findRow(tid);
+      if (!await ask(`Remove "${t.name}" from this report?`)) return;
+      sc.tests.splice(i, 1); delete R[tid];
+      if (!sc.tests.length) s.tests.sections = s.tests.sections.filter(x => x !== sc);
+      await API.updateSample(id, { tests: s.tests }); API.deleteResult(id, tid).catch(() => { });
+      redrawSecs(); toast('Test removed');
+    }
+    if (act === 'addtest') {
+      const row = await pickTest(sec); if (!row) return;
+      sec.tests.push(row); ensure(row);
+      await API.updateSample(id, { tests: s.tests });
+      redrawSecs(); $('#re-' + row.id)?.classList.add('open');
+      $('#row-' + row.id)?.scrollIntoView({ block: 'center' }); toast('Test added');
+    }
+    if (act === 'delsec') {
+      if (!await ask(`Remove the test method "${sec.title}" and all its results from this report?`)) return;
+      s.tests.sections = s.tests.sections.filter(x => x !== sec);
+      sec.tests.forEach(t => { delete R[t.id]; API.deleteResult(id, t.id).catch(() => { }); });
+      await API.updateSample(id, { tests: s.tests }); redrawSecs(); toast('Test method removed');
+    }
+    if (act === 'addmethod') {
+      const codes = await pickMethods('Add test methods to ' + s.report_no, m => (s.stage === 'tape_setting' ? m.stage === 'tape_setting' : !m.stage)); if (!codes?.length) return;
+      const used = new Set(s.tests.sections.map(x => x.id)); s.params = s.params || {};
+      codes.forEach(c => { const sc = snapMethod(S.methods[c], used); s.tests.sections.push(sc); sc.tests.forEach(ensure); sc.params.forEach(p => { if (p.def) (s.params[sc.id] = s.params[sc.id] || {})[p.key] = p.def; }); });
+      await API.updateSample(id, { tests: s.tests, params: s.params }); redrawSecs(); toast(codes.length + ' test method' + (codes.length > 1 ? 's' : '') + ' added');
+    }
+    if (act === 'addcond') {
+      const label = await ask('Name of the condition (e.g. Water temperature, Cycles)', true); if (!label) return;
+      (sec.params = sec.params || []).push({ key: uid(), label });
+      await API.updateSample(id, { tests: s.tests }); redrawSecs(); $('#se-' + secId)?.classList.add('open');
+    }
+    if (act === 'delcond') {
+      sec.params = sec.params.filter(p => p.key !== b.dataset.key);
+      await API.updateSample(id, { tests: s.tests }); redrawSecs(); $('#se-' + secId)?.classList.add('open');
+    }
+  };
+
+  /* --- photos --- */
+  const drawPhotos = async () => {
+    const urls = await API.photoUrls(s.photos || []);
+    $('#photos').innerHTML = (s.photos || []).map((p, i) => `<figure><img src="${esc(urls[p] || '')}" alt="Specimen ${i + 1}"><figcaption>Specimen ${i + 1}${editable ? ` <button class="link bad" data-rmph="${i}">remove</button>` : ''}</figcaption></figure>`).join('') || '<p class="muted">No photos yet. Take a photo of each tested specimen.</p>';
+    $$('[data-rmph]').forEach(b => b.onclick = async () => {
+      if (!await ask('Remove this photo?')) return;
+      const [p] = s.photos.splice(+b.dataset.rmph, 1);
+      await API.updateSample(id, { photos: s.photos }); API.removePhoto(p); drawPhotos();
+    });
+  };
+  $('#ph') && ($('#ph').onchange = async e => {
+    for (const file of e.target.files) {
+      try {
+        toast('Uploading photo…');
+        const blob = await shrink(file, DEMO ? 900 : 1600);
+        const p = await API.uploadPhoto(id, blob);
+        s.photos = [...(s.photos || []), p];
+        await API.updateSample(id, { photos: s.photos });
+      } catch (er) { toast(errMsg(er), true); }
+    }
+    e.target.value = ''; drawPhotos(); toast('Photo added');
+  });
+
+  drawPhotos(); progress();
+}
+
+function shrink(file, max) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      c.toBlob(b => (b ? res(b) : rej(new Error('Could not read image'))), 'image/jpeg', 0.8);
+      URL.revokeObjectURL(img.src);
+    };
+    img.onerror = () => rej(new Error('Could not read image'));
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+/* ----------------------------- report ------------------------------ */
+function rangeBar(t, req, val) {
+  const L = limits(t, req); const vs = (Array.isArray(val) ? val : [val]).map(num).filter(x => x !== null);
+  if (!L || !vs.length) return '';
+  const span = (L.max - L.min) || 1, lo = Math.min(L.min - span * 0.6, ...vs), hi = Math.max(L.max + span * 0.6, ...vs);
+  const pct = x => ((x - lo) / (hi - lo) * 100).toFixed(1);
+  return `<div class="rbar"><div class="band" style="left:${pct(L.min)}%;width:${(pct(L.max) - pct(L.min)).toFixed(1)}%"></div>
+    ${vs.map(v => `<i class="${v >= L.min && v <= L.max ? 'in' : 'out'}" style="left:${pct(v)}%"></i>`).join('')}
+    <span class="lo" style="left:${pct(L.min)}%">${L.min}</span><span class="hi" style="left:${pct(L.max)}%">${L.max}</span></div>`;
+}
+
+async function viewReport(id) {
+  page('<div class="loading">Loading…</div>');
+  const [s, res] = await Promise.all([API.getSample(id), API.results(id)]);
+  const R = Object.fromEntries(res.map(r => [r.test_id, r])), dec = s.tests.gradeDecimal, tape = s.tests.style === 'tape' || s.stage === 'tape_setting';
+  const urls = await API.photoUrls(s.photos || []);
+  const rows = allRows(s), sm = summaryOf(s.tests.sections, R), ov = s.overall || overallOf(rows, R);
+  const P = (sec, k) => s.params?.[sec]?.[k];
+  const job = STAGES[s.stage].job !== 'none';
+  const keyRows = tape ? rows.filter(t => ['claim', 'pair', 'min', 'range'].includes(t.kind)) : [];
+  page(`
+  <div class="noprint row-between"><a class="link" href="#/s/${id}">← Back to results</a><button class="btn primary" id="prt">Print / Save PDF</button></div>
+  ${s.status !== 'approved' ? `<div class="noprint alert">Draft – this report is not approved yet (${STATUS[s.status].label}).</div>` : ''}
+  <article class="report ${tape ? 'tape' : ''}">
+    <header class="rh">
+      <img src="${esc(LOGO)}" alt="Naturub" class="rlogo">
+      <div class="rco"><h1>${esc(CFG.COMPANY)}</h1><p>${esc(CFG.COMPANY_LINE)}</p></div>
+      <table class="rdoc"><tr><th>Doc No</th><td>${esc(CFG.DOC_NO)}</td></tr><tr><th>Issue date</th><td>${esc(CFG.ISSUE_DATE || '—')}</td></tr><tr><th>Revision</th><td>${esc(CFG.REVISION)}</td></tr></table>
+    </header>
+    <div class="rtitle"><div><h2>${tape ? 'Tape Setting Test Report' : 'Laboratory Test Report'}</h2><p>${esc(s.tests.formatLabel || '')}${s.buyer_name ? ' · ' + esc(s.buyer_name) : ''}</p></div>
+      <div class="stamp s-${ov || 'none'}"><small>Overall result</small><b>${ov || 'PENDING'}</b></div></div>
+    <div class="rinfo">
+      ${[['Report number', s.report_no], ['Date checked', fmtDate(s.tested_at || s.received_at)], ['Stage', STAGES[s.stage].label], ['Sample / Production', s.sample_type],
+         ...(job ? [['Job / PO number', s.job_po]] : []), ['Reference / Format no.', s.reference_no], ['Buyer', s.buyer_name], ['Customer', s.customer_name],
+         ['Item description', s.item_description + (s.color ? ' – ' + s.color : '')], ['Received', fmtDate(s.received_at)]]
+        .map(([k, v]) => `<div><span>${esc(k)}</span><b>${esc(v || '—')}</b></div>`).join('')}
+    </div>
+    ${tape && keyRows.length ? `<div class="keys">${keyRows.map(t => { const r = R[t.id] || {}, fv = finalVerdict(r);
+      return `<div class="key k-${fv || 'none'}"><div class="row-between"><span>${esc(t.name)}</span><em>${fv || '—'}</em></div><b>${esc(valueText(t, r.value, dec) || '—')} <small>${esc(t.unit)}</small></b><small class="muted">${esc(reqText(t, r.req || t.req, dec))}</small>${rangeBar(t, r.req || t.req, r.value)}</div>`; }).join('')}</div>` : ''}
+    <div class="rsum"><span><b>${sm.total}</b> tests</span><span class="g"><b>${sm.pass}</b> pass</span><span class="r"><b>${sm.fail}</b> fail</span><span class="d"><b>${sm.data}</b> data</span></div>
+    <table class="rt tests">
+      <thead><tr><th>Test</th><th>Method</th><th>Requirement</th><th>Result</th><th>Verdict</th></tr></thead>
+      <tbody>${s.tests.sections.map((sec, si) => `${sec.cat && sec.cat !== s.tests.sections[si - 1]?.cat ? `<tr class="catrow"><td colspan="5">${esc(sec.cat)}</td></tr>` : ''}
+        <tr class="secrow"><td colspan="5"><b>${esc(sec.title)}</b>${sec.method ? ` <span>[${esc(sec.method)}]</span>` : ''}
+          ${(sec.params || []).map(p => `<span class="cond">${esc(p.label)}: <b>${esc(P(sec.id, p.key) || '—')}</b></span>`).join('')}</td></tr>
+        ${sec.tests.map(t => {
+          const r = R[t.id] || { req: t.req }, fv = finalVerdict(r);
+          return `<tr><td>${esc(t.name)}${t.unit ? ` <small>(${esc(t.unit)})</small>` : ''}${t.kind === 'stain' ? '<br><small>Ace / Cot / Nyl / Pol / Acr / Wool</small>' : ''}${r.comment ? `<br><small class="cm">${esc(r.comment)}</small>` : ''}</td>
+            <td>${esc(t.method || sec.method)}</td><td>${esc(reqText(t, r.req || t.req, dec))}</td><td class="res">${esc(valueText(t, r.value, dec))}</td>
+            <td>${fv ? `<span class="v v-${fv}">${fv}</span>` : ''}</td></tr>`;
+        }).join('')}`).join('')}
+      </tbody>
+    </table>
+    ${(s.photos || []).length ? `<div class="rbox"><h3>Tested specimens</h3><div class="rphotos">${s.photos.map((p, i) => `<figure><img src="${esc(urls[p] || '')}"><figcaption>Specimen ${i + 1}</figcaption></figure>`).join('')}</div></div>` : ''}
+    <div class="rbox"><h3>Remarks</h3><p>${esc(s.remarks || '—')}</p></div>
+    <div class="sign">
+      <div><span>Tested by – ${esc(s.tests.testedBy || 'Laboratory Supervisor')}</span><b>${esc(who(s.tested_by) || ' ')}</b><small>${s.tested_at ? 'Signed electronically · ' + fmtDate(s.tested_at) : 'Signature / Date'}</small></div>
+      <div><span>Approved by – Head of the Laboratory</span><b>${esc(who(s.approved_by) || ' ')}</b><small>${s.approved_at ? 'Approved electronically · ' + fmtDate(s.approved_at) : 'Signature / Date'}</small></div>
+    </div>
+    <footer class="rfoot">The results relate only to the items tested. This report shall not be reproduced except in full without the written approval of the laboratory. · ${esc(s.report_no)} · Printed ${fmtDT(new Date())}</footer>
+  </article>`);
+  $('#prt').onclick = () => { try { window.print(); } catch (e) { toast('Printing is not available here', true); } };
+}
+
+/* -------------------------- summary reports ------------------------ */
+const RP = { range: '30', group: 'day', stage: '', buyer: '', from: '', to: '' };
+async function viewReports() {
+  if (!can('reports')) { location.hash = '#/'; return; }
+  page('<div class="loading">Loading…</div>');
+  const startOf = () => {
+    const d = new Date(); d.setHours(0, 0, 0, 0);
+    if (RP.range === 'custom') return RP.from ? new Date(RP.from) : new Date(d.getTime() - 30 * 864e5);
+    if (RP.range === 'today') return d;
+    if (RP.range === 'week') { const k = (d.getDay() + 6) % 7; return new Date(d.getTime() - k * 864e5); }
+    if (RP.range === 'month') return new Date(d.getFullYear(), d.getMonth(), 1);
+    if (RP.range === 'year') return new Date(d.getFullYear(), 0, 1);
+    return new Date(d.getTime() - (+RP.range - 1) * 864e5);
+  };
+  const from = startOf(), to = RP.range === 'custom' && RP.to ? new Date(new Date(RP.to).getTime() + 864e5) : new Date(Date.now() + 864e5);
+  const all = await API.listSamples(from.toISOString());
+  const list = all.filter(s => new Date(s.received_at) < to && (!RP.stage || s.stage === RP.stage) && (!RP.buyer || (s.buyer_name || '') === RP.buyer));
+  const buyers = [...new Set(all.map(s => s.buyer_name || '').filter(Boolean))].sort();
+
+  const keyOf = dt => {
+    const d = new Date(dt); d.setHours(0, 0, 0, 0);
+    if (RP.group === 'month') return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+    if (RP.group === 'week') { const k = (d.getDay() + 6) % 7; d.setDate(d.getDate() - k); }
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  };
+  const labelOf = k => {
+    if (RP.group === 'month') return new Date(k + '-01').toLocaleDateString('en-GB', { month: 'short', year: 'numeric' });
+    const d = new Date(k); return (RP.group === 'week' ? 'Wk of ' : '') + d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
+  };
+  const periods = {};
+  for (let d = new Date(from); d < to && d <= new Date(); d = new Date(d.getTime() + 864e5)) periods[keyOf(d)] = { rec: 0, pass: 0, fail: 0, data: 0, appr: 0 };
+  const done = list.filter(s => s.overall && ['submitted', 'approved'].includes(s.status));
+  list.forEach(s => { const p = periods[keyOf(s.received_at)]; if (!p) return; p.rec++; if (s.overall && ['submitted', 'approved'].includes(s.status)) p[s.overall.toLowerCase()]++; if (s.status === 'approved') p.appr++; });
+  const appr = list.filter(s => s.status === 'approved' && s.approved_at);
+  const tat = appr.length ? appr.reduce((a, s) => a + (new Date(s.approved_at) - new Date(s.received_at)), 0) / appr.length / 36e5 : null;
+  const pass = done.filter(s => s.overall === 'PASS').length, fail = done.filter(s => s.overall === 'FAIL').length;
+  const rate = pass + fail ? Math.round(100 * pass / (pass + fail)) : null;
+  const pending = list.filter(s => s.status !== 'approved').length;
+  const group = (keyFn) => {
+    const m = {};
+    list.forEach(s => { const k = keyFn(s) || '—'; const g = m[k] = m[k] || { rec: 0, appr: 0, pass: 0, fail: 0, data: 0, tat: 0 };
+      g.rec++; if (s.status === 'approved') { g.appr++; g.tat += (new Date(s.approved_at) - new Date(s.received_at)) / 36e5; }
+      if (s.overall && ['submitted', 'approved'].includes(s.status)) g[s.overall.toLowerCase()]++; });
+    return Object.entries(m).sort((a, b) => b[1].rec - a[1].rec);
+  };
+  const fails = {}; done.forEach(s => (s.summary?.fails || []).forEach(n => (fails[n] = (fails[n] || 0) + 1)));
+  const topFails = Object.entries(fails).sort((a, b) => b[1] - a[1]).slice(0, 10);
+  const people = {}; list.forEach(s => { if (s.tested_by) { const p = people[s.tested_by] = people[s.tested_by] || { sub: 0, appr: 0 }; p.sub++; } if (s.approved_by) { const p = people[s.approved_by] = people[s.approved_by] || { sub: 0, appr: 0 }; p.appr++; } });
+  const pk = Object.entries(periods), maxRec = Math.max(1, ...pk.map(([, p]) => p.rec));
+  const fmtTat = h => (h === null ? '—' : h < 48 ? h.toFixed(1) + ' h' : (h / 24).toFixed(1) + ' days');
+  const pr = (p, f) => (p + f ? Math.round(100 * p / (p + f)) + '%' : '—');
+  const tbl = (title, rows, name) => `<section class="card"><h2>${title}</h2><div class="scroll"><table class="dtable"><thead><tr><th>${name}</th><th>Received</th><th>Approved</th><th>Pass</th><th>Fail</th><th>Data</th><th>Pass rate</th><th>Avg turnaround</th></tr></thead>
+    <tbody>${rows.map(([k, g]) => `<tr><td>${esc(k)}</td><td>${g.rec}</td><td>${g.appr}</td><td class="g">${g.pass}</td><td class="r">${g.fail}</td><td>${g.data}</td><td><div class="minibar"><i style="width:${g.pass + g.fail ? 100 * g.pass / (g.pass + g.fail) : 0}%"></i></div>${pr(g.pass, g.fail)}</td><td>${fmtTat(g.appr ? g.tat / g.appr : null)}</td></tr>`).join('') || '<tr><td colspan="8" class="muted">No data</td></tr>'}</tbody></table></div></section>`;
+
+  page(`
+  <div class="row-between"><h1>Summary reports</h1><div class="noprint"><button class="btn" id="rcsv">Export CSV</button> <button class="btn" id="rprint">Print</button></div></div>
+  <div class="card rfilters noprint">
+    <div class="tabs">${[['day', 'Daily'], ['week', 'Weekly'], ['month', 'Monthly']].map(([k, v]) => `<button data-g="${k}" class="${RP.group === k ? 'on' : ''}">${v}</button>`).join('')}</div>
+    <div class="grid4">
+      <label>Period<select id="rr">${[['today', 'Today'], ['week', 'This week'], ['month', 'This month'], ['7', 'Last 7 days'], ['30', 'Last 30 days'], ['90', 'Last 90 days'], ['year', 'This year'], ['custom', 'Custom dates']].map(([k, v]) => `<option value="${k}" ${RP.range === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+      ${RP.range === 'custom' ? `<label>From<input type="date" id="rfrom" value="${esc(RP.from)}"></label><label>To<input type="date" id="rto" value="${esc(RP.to)}"></label>` : ''}
+      <label>Stage<select id="rst"><option value="">All stages</option>${Object.entries(STAGES).map(([k, v]) => `<option value="${k}" ${RP.stage === k ? 'selected' : ''}>${v.label}</option>`).join('')}</select></label>
+      <label>Buyer<select id="rbu"><option value="">All buyers</option>${buyers.map(b => `<option ${RP.buyer === b ? 'selected' : ''}>${esc(b)}</option>`).join('')}</select></label>
+    </div>
+  </div>
+  <p class="muted small">${fmtDate(from)} – ${fmtDate(new Date(Math.min(to - 864e5, Date.now())))} · by date received</p>
+  <div class="kpis six">
+    <div class="kpi"><span class="kdot b"></span><b>${list.length}</b><span>Samples received</span></div>
+    <div class="kpi"><span class="kdot g"></span><b>${appr.length}</b><span>Reports approved</span></div>
+    <div class="kpi"><span class="kdot w"></span><b>${pending}</b><span>Still in progress</span></div>
+    <div class="kpi"><span class="kdot g"></span><b>${rate === null ? '—' : rate + '%'}</b><span>Pass rate</span></div>
+    <div class="kpi"><span class="kdot r"></span><b>${fail}</b><span>Failed reports</span></div>
+    <div class="kpi"><span class="kdot t"></span><b>${fmtTat(tat)}</b><span>Avg turnaround</span></div>
+  </div>
+  <section class="card"><div class="row-between"><h2>${{ day: 'Daily', week: 'Weekly', month: 'Monthly' }[RP.group]} trend</h2>
+    <div class="legend"><span><i class="lg-rec"></i>Received</span><span><i class="lg-p"></i>Pass</span><span><i class="lg-f"></i>Fail</span><span><i class="lg-d"></i>Data</span></div></div>
+    <div class="trend">${pk.map(([k, p]) => `<div class="tcol" title="${esc(labelOf(k))}: ${p.rec} received, ${p.pass} pass, ${p.fail} fail, ${p.data} data">
+      <div class="tbars"><div class="trec" style="height:${100 * p.rec / maxRec}%"><span>${p.rec || ''}</span></div>
+      <div class="tres" style="height:${100 * (p.pass + p.fail + p.data) / maxRec}%"><i class="p" style="flex:${p.pass}"></i><i class="f" style="flex:${p.fail}"></i><i class="d" style="flex:${p.data}"></i></div></div>
+      <small>${esc(labelOf(k))}</small></div>`).join('')}</div>
+  </section>
+  ${tbl('By stage', group(s => STAGES[s.stage]?.label), 'Stage')}
+  ${tbl('By buyer', group(s => s.buyer_name), 'Buyer')}
+  <div class="two">
+    <section class="card"><h2>Most failed tests</h2>${topFails.length ? `<div class="hbars">${topFails.map(([n, c]) => `<div><span>${esc(n)}</span><div><i style="width:${100 * c / topFails[0][1]}%"></i><b>${c}</b></div></div>`).join('')}</div>` : '<p class="muted">No failed tests in this period.</p>'}</section>
+    <section class="card"><h2>Work by person</h2><table class="dtable"><thead><tr><th>Name</th><th>Submitted</th><th>Approved</th></tr></thead><tbody>${Object.entries(people).map(([id, p]) => `<tr><td>${esc(who(id) || id)}</td><td>${p.sub}</td><td>${p.appr}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No data</td></tr>'}</tbody></table></section>
+  </div>`);
+  const re = () => viewReports();
+  $$('[data-g]').forEach(b => b.onclick = () => { RP.group = b.dataset.g; re(); });
+  $('#rr').onchange = e => { RP.range = e.target.value; if (RP.range === 'year' && RP.group === 'day') RP.group = 'month'; re(); };
+  $('#rst').onchange = e => { RP.stage = e.target.value; re(); };
+  $('#rbu').onchange = e => { RP.buyer = e.target.value; re(); };
+  $('#rfrom') && ($('#rfrom').onchange = e => { RP.from = e.target.value; re(); });
+  $('#rto') && ($('#rto').onchange = e => { RP.to = e.target.value; re(); });
+  $('#rprint').onclick = () => { try { window.print(); } catch (e) { toast('Printing is not available here', true); } };
+  $('#rcsv').onclick = () => downloadCsv(`lab-summary-${RP.group}-${new Date().toISOString().slice(0, 10)}.csv`,
+    [['Period', 'Received', 'Approved', 'Pass', 'Fail', 'Data'], ...pk.map(([k, p]) => [labelOf(k), p.rec, p.appr, p.pass, p.fail, p.data]), [], ['Samples'], ...sampleCsvRows(list)]);
+}
+
+/* ------------------ shared editor for a test method ----------------- */
+function catList() {
+  const cats = new Set([...window.LAB.CATS, ...Object.values(S.methods).map(m => m.cat).filter(Boolean)]);
+  return `<datalist id="catlist">${[...cats].map(c => `<option value="${esc(c)}">`).join('')}</datalist>`;
+}
+function secEditorHtml(sec, si, dec, list) {
+  return `<section class="card sec">
+    <div class="sechead"><div><span class="catlbl">${esc(sec.cat || '')}</span><h2>${esc(sec.title)} ${sec.method ? `<small>[${esc(sec.method)}]</small>` : ''}</h2></div>
+      ${list ? `<div class="fbtns"><button class="btn small" data-mv="${si}" data-dir="-1" ${si ? '' : 'disabled'} title="Move up">↑</button><button class="btn small" data-mv="${si}" data-dir="1" ${si < list - 1 ? '' : 'disabled'} title="Move down">↓</button>
+        <button class="btn small bad" data-delsec="${si}">Remove</button></div>` : ''}</div>
+    <div class="grid3"><label>Test method name<input data-s="${si}" data-sf="title" value="${esc(sec.title)}"></label>
+      <label>Standard / method no.<input data-s="${si}" data-sf="method" value="${esc(sec.method || '')}"></label>
+      <label>Category (report heading)<input data-s="${si}" data-sf="cat" list="catlist" value="${esc(sec.cat || '')}"></label></div>
+    <p class="muted small">Test conditions (name – default value)</p>
+    ${(sec.params || []).map((p, pi) => `<div class="condrow"><input data-s="${si}" data-pi="${pi}" data-pf="label" value="${esc(p.label)}"><input data-s="${si}" data-pi="${pi}" data-pf="def" placeholder="default" value="${esc(p.def || '')}"><button class="link bad" data-delp="${si}_${pi}">Remove</button></div>`).join('')}
+    <button class="btn small" data-addp="${si}">+ Add condition</button>
+    <p class="muted small" style="margin-top:.9rem">Result lines</p>
+    <div class="ftests">${sec.tests.map((t, ti) => `<div class="ftest">
+      <div class="row-between"><b>${esc(t.name)}</b><span class="fbtns"><button class="btn small" data-tmv="${si}_${ti}" data-dir="-1" ${ti ? '' : 'disabled'}>↑</button><button class="btn small" data-tmv="${si}_${ti}" data-dir="1" ${ti < sec.tests.length - 1 ? '' : 'disabled'}>↓</button><button class="btn small bad" data-tdel="${si}_${ti}">Remove</button></span></div>
+      <div class="muted small">Requirement: ${esc(reqText(t, t.req, dec))}</div>
+      <div class="grid4">${defFields(t, `data-st="${si}_${ti}"`)}${reqFields(t, t.req, `data-st="${si}_${ti}"`, dec)}</div></div>`).join('')}</div>
+    <button class="btn addbtn" data-addt="${si}">+ Add result line</button>
+  </section>`;
+}
+/* handles edits in secEditorHtml; returns true when the event was its own */
+async function secEditorChange(e, secs, draw) {
+  const el = e.target, val = el.type === 'checkbox' ? el.checked : el.value, d = el.dataset;
+  if (d.sf) { secs[+d.s][d.sf] = val; draw(); return true; }
+  if (d.pf) { secs[+d.s].params[+d.pi][d.pf] = val; return true; }
+  if (d.st) {
+    const [si, ti] = d.st.split('_').map(Number), t = secs[si].tests[ti];
+    if (d.d) { t[d.d] = val; if (d.d === 'kind') t.req = defaultReq(val); }
+    if (d.f) { t.req = { ...t.req }; if (d.f === 'auto') t.req.auto = val ? 'width' : null; else t.req[d.f] = val === '' ? null : val; }
+    draw(); return true;
+  }
+  return false;
+}
+async function secEditorClick(b, secs, draw) {
+  const d = b.dataset;
+  if (d.mv !== undefined) { const i = +d.mv, j = i + +d.dir; [secs[i], secs[j]] = [secs[j], secs[i]]; draw(); return true; }
+  if (d.delsec !== undefined) { if (await ask(`Remove "${secs[+d.delsec].title}" from this buyer?`)) { secs.splice(+d.delsec, 1); draw(); } return true; }
+  if (d.addp !== undefined) { const sec = secs[+d.addp]; (sec.params = sec.params || []).push({ key: uid(), label: 'New condition' }); draw(); return true; }
+  if (d.delp !== undefined) { const [si, pi] = d.delp.split('_').map(Number); secs[si].params.splice(pi, 1); draw(); return true; }
+  if (d.tmv !== undefined) { const [si, ti] = d.tmv.split('_').map(Number), a = secs[si].tests, j = ti + +d.dir; [a[ti], a[j]] = [a[j], a[ti]]; draw(); return true; }
+  if (d.tdel !== undefined) { const [si, ti] = d.tdel.split('_').map(Number); secs[si].tests.splice(ti, 1); draw(); return true; }
+  if (d.addt !== undefined) { const row = await pickTest(secs[+d.addt]); if (row) { row.method = row.method || secs[+d.addt].method; secs[+d.addt].tests.push(row); draw(); } return true; }
+  return false;
+}
+
+/* result lines of a method, unless it has one line named like the method */
+const mLines = m => (m.tests.length === 1 && m.tests[0].name === m.title ? '' : m.tests.map(t => esc(t.name)).join(' · '));
+
+/* choose test methods from the list (grouped by category) */
+function methodChecklist(name, filter, checked = () => false) {
+  const ms = Object.values(S.methods).filter(m => m.active !== false && filter(m));
+  const cats = [...new Set([...window.LAB.CATS, ...ms.map(m => m.cat || 'OTHER')])];
+  return cats.map(c => {
+    const g = ms.filter(m => (m.cat || 'OTHER') === c); if (!g.length) return '';
+    return `<div class="tsec"><b class="catlbl">${esc(c)}</b><div class="checks">${g.map(m => `<label class="chk mchk"><input type="checkbox" name="${name}" value="${esc(m.code)}" ${checked(m) ? 'checked' : ''}>
+      <span><b>${esc(m.title)}</b> <small>[${esc(m.method)}]</small>${mLines(m) ? `<br><small class="muted">${mLines(m)}</small>` : ''}</span></label>`).join('')}</div></div>`;
+  }).join('');
+}
+function pickMethods(title, filter) {
+  return modal(`<h3>${esc(title)}</h3><div class="mlist">${methodChecklist('pm', filter)}</div>`,
+    d => [...d.querySelectorAll('input[name=pm]:checked')].map(x => x.value));
+}
+const codeFrom = (txt, taken) => {
+  let c = String(txt).toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 30) || 'NEW';
+  const base = c; let n = 2; while (taken[c]) c = base + '_' + n++; return c;
+};
+
+/* --------------------------- buyer formats -------------------------- */
+async function viewFormats() {
+  if (!can('formats')) { location.hash = '#/'; return; }
+  await loadFormats();
+  const list = Object.values(S.formats).filter(f => !f.stage);
+  page(`<div class="row-between"><h1>Buyers & report formats</h1><div class="fbtns"><a class="btn" href="#/methods">${ic('flask')} Test methods</a><a class="btn primary" href="#/format/new">+ Register new buyer</a></div></div>
+  <p class="muted">Each buyer uses a list of test methods with that buyer's requirements. Changes apply to samples received after saving – reports already received keep their tests.</p>
+  <div class="flist">${list.map(f => `<div class="card fcard ${f.active === false ? 'off' : ''}">
+    <div class="row-between"><div><b>${esc(f.label)}</b><div class="muted small">${f.sections.length} test methods · ${f.custom ? (f.builtin ? 'customised' : 'registered in app') : 'built-in'}${f.active === false ? ' · hidden' : ''}</div></div>
+    <div class="fbtns"><a class="btn small" href="#/format/${esc(f.code)}">Edit</a><button class="btn small" data-dup="${esc(f.code)}">Copy</button></div></div>
+    <div class="chips">${f.sections.map(x => `<span class="chip">${esc(x.title)}${x.method ? ' · ' + esc(x.method) : ''}</span>`).join('')}</div></div>`).join('')}</div>`);
+  $$('[data-dup]').forEach(b => b.onclick = async () => {
+    const name = await ask('Buyer name for the copy', true); if (!name) return;
+    const src = clone(S.formats[b.dataset.dup]), code = codeFrom(name, S.formats);
+    try {
+      await API.saveFormat({ code, label: name, active: true, data: { buyer: name, testedBy: src.testedBy, gradeDecimal: !!src.gradeDecimal, sections: src.sections } });
+      location.hash = '#/format/' + code;
+    } catch (er) { toast(errMsg(er), true); }
+  });
+}
+
+async function viewFormatEdit(code) {
+  if (!can('formats')) { location.hash = '#/'; return; }
+  await loadFormats();
+  if (code === 'new') return registerBuyer();
+  const src = S.formats[code]; if (!src) { location.hash = '#/formats'; return; }
+  const f = clone(src);
+  const draw = () => {
+    const y = window.scrollY;
+    page(`<div class="row-between"><a class="link" href="#/formats">← Buyers</a><div class="fbtns"><button class="btn" id="fcancel">Cancel</button><button class="btn primary" id="fsave">Save buyer format</button></div></div>
+    ${catList()}
+    <section class="card"><h1>${esc(f.label)}</h1>
+      <div class="grid4">
+        <label>Format name<input data-ff="label" value="${esc(f.label)}"></label>
+        <label>Buyer name<input data-ff="buyer" value="${esc(f.buyer || '')}"></label>
+        <label>Tested by<select data-ff="testedBy">${['Laboratory Supervisor', 'Laboratory Assistant'].map(o => `<option ${f.testedBy === o ? 'selected' : ''}>${o}</option>`).join('')}</select></label>
+        <label>Grade style<select data-ff="gradeDecimal"><option value="1" ${f.gradeDecimal ? 'selected' : ''}>Decimal (3.5)</option><option value="" ${!f.gradeDecimal ? 'selected' : ''}>Half grade (3-4)</option></select></label>
+      </div>
+      <label class="chk inline"><input type="checkbox" data-ff="active" ${f.active !== false ? 'checked' : ''}> Show this buyer when receiving samples</label>
+      ${f.custom && f.builtin ? '<button class="link bad" id="freset">Reset to the built-in version</button>' : ''}
+      ${f.custom && !f.builtin ? '<button class="link bad" id="fdel">Delete this buyer format</button>' : ''}
+    </section>
+    <div class="row-between"><h2>Test methods for this buyer (${f.sections.length})</h2><button class="btn" id="addm">+ Add test methods</button></div>
+    ${f.sections.map((sec, si) => secEditorHtml(sec, si, f.gradeDecimal, f.sections.length)).join('') || '<div class="card empty">No test methods yet – press “+ Add test methods”.</div>'}
+    <button class="btn wide" id="addm2">+ Add test methods</button>`);
+    window.scrollTo(0, y);
+  };
+  const app = $('#app');
+  const addMethods = async () => {
+    const codes = await pickMethods('Add test methods to ' + f.label, m => !m.stage); if (!codes?.length) return;
+    const used = new Set(f.sections.map(x => x.id));
+    codes.forEach(c => f.sections.push(snapMethod(S.methods[c], used, true)));
+    draw(); toast(codes.length + ' test method' + (codes.length > 1 ? 's' : '') + ' added');
+  };
+  draw();
+  app.onchange = async e => {
+    const el = e.target, val = el.type === 'checkbox' ? el.checked : el.value;
+    if (el.dataset.ff) { f[el.dataset.ff] = el.dataset.ff === 'gradeDecimal' ? !!val : val; if (el.dataset.ff === 'label') $('h1').textContent = val; return; }
+    await secEditorChange(e, f.sections, draw);
+  };
+  app.onclick = async e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.id === 'fcancel') { location.hash = '#/formats'; return; }
+    if (b.id === 'addm' || b.id === 'addm2') return addMethods();
+    if (b.id === 'fsave') {
+      const { code: c, label, active, custom, builtin, ...data } = f;
+      try { await API.saveFormat({ code, label: f.label, data, active: f.active !== false }); await loadFormats(); toast('Buyer format saved'); location.hash = '#/formats'; } catch (er) { toast(errMsg(er), true); }
+      return;
+    }
+    if (b.id === 'freset') { if (await ask('Remove your changes and go back to the built-in version?')) { await API.deleteFormat(code); await loadFormats(); location.hash = '#/formats'; } return; }
+    if (b.id === 'fdel') { if (await ask('Delete this buyer format? Reports already made with it are kept.')) { await API.deleteFormat(code); await loadFormats(); location.hash = '#/formats'; } return; }
+    await secEditorClick(b, f.sections, draw);
+  };
+}
+
+function registerBuyer() {
+  page(`<div class="row-between"><a class="link" href="#/formats">← Buyers</a></div>
+  <form id="rb" class="form">
+    <section class="card"><h1>Register new buyer</h1>
+      <h2 class="step"><span>1</span>Buyer</h2>
+      <div class="grid4">
+        <label class="span2">Buyer name <em class="reqstar">*</em><input name="buyer" required placeholder="e.g. Decathlon"></label>
+        <label>Tested by<select name="testedBy"><option>Laboratory Supervisor</option><option>Laboratory Assistant</option></select></label>
+        <label>Grade style<select name="gradeDecimal"><option value="">Half grade (3-4)</option><option value="1">Decimal (3.5)</option></select></label>
+      </div>
+    </section>
+    <section class="card">
+      <div class="row-between"><h2 class="step"><span>2</span>Select the test methods this buyer needs</h2><span class="pill" id="mcount">0 selected</span></div>
+      <p class="hint">Missing a method? <a href="#/methods">Create a new test method</a> (you can copy an existing one), then come back.</p>
+      ${methodChecklist('m', m => !m.stage)}
+    </section>
+    <div class="actions"><a class="btn" href="#/formats">Cancel</a><button class="btn primary">Register buyer & set requirements →</button></div>
+  </form>`);
+  const f = $('#rb');
+  f.onchange = () => { const n = $$('input[name=m]:checked', f).length; $('#mcount').textContent = n + ' selected'; };
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const fd = new FormData(f), buyer = fd.get('buyer').trim(), codes = fd.getAll('m');
+    if (!codes.length) return toast('Select at least one test method', true);
+    const used = new Set(), code = codeFrom(buyer, S.formats);
+    const data = { buyer, testedBy: fd.get('testedBy'), gradeDecimal: !!fd.get('gradeDecimal'), sections: codes.map(c => snapMethod(S.methods[c], used, true)) };
+    try { await API.saveFormat({ code, label: buyer, data, active: true }); await loadFormats(); toast('Buyer registered – now check the requirements'); location.hash = '#/format/' + code; }
+    catch (er) { toast(errMsg(er), true); }
+  };
+}
+
+/* ---------------------------- test methods --------------------------- */
+async function viewMethods() {
+  if (!can('formats')) { location.hash = '#/'; return; }
+  await loadFormats();
+  const ms = Object.values(S.methods);
+  const cats = [...new Set([...window.LAB.CATS, ...ms.map(m => m.cat || 'OTHER')])];
+  page(`<div class="row-between"><h1>Test methods</h1><div class="fbtns"><a class="btn" href="#/formats">${ic('doc')} Buyers</a><button class="btn primary" id="newm">+ New test method</button></div></div>
+  <p class="muted">These are the methods you choose from when registering a buyer or receiving a sample. To make a new one, copy the closest method and adjust it.</p>
+  ${cats.map(c => { const g = ms.filter(m => (m.cat || 'OTHER') === c); return g.length ? `<h2 class="cathead">${esc(c)}</h2><div class="flist">${g.map(m => `<div class="card fcard ${m.active === false ? 'off' : ''}">
+    <div class="row-between"><div><b>${esc(m.title)}</b> <span class="muted">[${esc(m.method)}]</span><div class="muted small">${m.tests.length} result line${m.tests.length > 1 ? 's' : ''} · ${m.custom ? (m.builtin ? 'customised' : 'made in app') : 'built-in'}${m.stage ? ' · tape setting only' : ''}${m.active === false ? ' · hidden' : ''}</div></div>
+    <div class="fbtns"><a class="btn small" href="#/method/${esc(m.code)}">Edit</a><button class="btn small" data-copy="${esc(m.code)}">Copy</button></div></div>
+    <div class="muted small">${m.tests.map(t => esc(t.name) + ': ' + esc(reqText(t, t.req, false))).join(' · ')}</div></div>`).join('')}</div>` : ''; }).join('')}`);
+  $('#newm').onclick = () => newMethod('');
+  $$('[data-copy]').forEach(b => b.onclick = () => newMethod(b.dataset.copy));
+}
+
+async function newMethod(from) {
+  const src = from ? S.methods[from] : null;
+  const opts = Object.values(S.methods).map(m => `<option value="${esc(m.code)}" ${m.code === from ? 'selected' : ''}>${esc(m.title)} [${esc(m.method)}]</option>`).join('');
+  const r = await modal(`<h3>New test method</h3>
+    <label>Copy from<select id="nmf"><option value="">Start empty</option>${opts}</select></label>
+    <label>Test method name<input id="nmt" value="${esc(src ? src.title : '')}" placeholder="e.g. CF to Dry Cleaning"></label>
+    <label>Standard / method no.<input id="nms" placeholder="e.g. ISO 105-D01"></label>`, d => {
+    const t = d.querySelector('#nmt').value.trim(), s = d.querySelector('#nms').value.trim();
+    if (!t || !s) { (t ? d.querySelector('#nms') : d.querySelector('#nmt')).focus(); return undefined; }
+    return { from: d.querySelector('#nmf').value, title: t, method: s };
+  });
+  if (!r) return;
+  const base = r.from ? clone(S.methods[r.from]) : { cat: '', params: [], tests: [] };
+  const code = codeFrom(r.title + '_' + r.method, S.methods);
+  const data = { cat: base.cat || 'OTHER', title: r.title, method: r.method, params: base.params || [], tests: (base.tests || []).map(t => ({ ...t, method: r.method })) };
+  try { await API.saveMethod({ code, name: r.title, data, active: true }); await loadFormats(); location.hash = '#/method/' + code; } catch (er) { toast(errMsg(er), true); }
+}
+
+
+async function viewMethodEdit(code) {
+  if (!can('formats')) { location.hash = '#/'; return; }
+  await loadFormats();
+  const src = S.methods[code]; if (!src) { location.hash = '#/methods'; return; }
+  const m = clone(src), secs = [m];
+  const draw = () => {
+    const y = window.scrollY;
+    page(`<div class="row-between"><a class="link" href="#/methods">← Test methods</a><div class="fbtns"><button class="btn" id="mcopy">Copy as new method</button><button class="btn" id="mcancel">Cancel</button><button class="btn primary" id="msave">Save test method</button></div></div>
+    ${catList()}
+    ${m.stage ? '<div class="hint">Tape setting method – its tolerance is fixed for every buyer.</div>' : ''}
+    ${secEditorHtml(m, 0, false, 0)}
+    <section class="card"><label class="chk inline"><input type="checkbox" id="mact" ${m.active !== false ? 'checked' : ''}> Show this method in the selection lists</label>
+      <p class="muted small">Buyers that already use this method keep their own copy and requirements. To update a buyer, open it under Buyers, remove the method and add it again.</p>
+      ${m.custom && m.builtin ? '<button class="link bad" id="mreset">Reset to the built-in version</button>' : ''}
+      ${m.custom && !m.builtin ? '<button class="link bad" id="mdel">Delete this test method</button>' : ''}</section>`);
+    window.scrollTo(0, y);
+  };
+  draw();
+  const app = $('#app');
+  app.onchange = async e => { if (e.target.id === 'mact') { m.active = e.target.checked; return; } await secEditorChange(e, secs, draw); };
+  app.onclick = async e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.id === 'mcancel') { location.hash = '#/methods'; return; }
+    if (b.id === 'mcopy') { await newMethod(code); return; }
+    if (b.id === 'msave') {
+      const data = { cat: m.cat, title: m.title, method: m.method, params: m.params || [], tests: m.tests, ...(m.stage ? { stage: m.stage } : {}) };
+      try { await API.saveMethod({ code, name: m.title, data, active: m.active !== false }); await loadFormats(); toast('Test method saved'); location.hash = '#/methods'; } catch (er) { toast(errMsg(er), true); }
+      return;
+    }
+    if (b.id === 'mreset' || b.id === 'mdel') { if (await ask(b.id === 'mdel' ? 'Delete this test method?' : 'Go back to the built-in version?')) { await API.deleteMethod(code); await loadFormats(); location.hash = '#/methods'; } return; }
+    await secEditorClick(b, secs, draw);
+  };
+}
+
+/* ------------------------------ users ------------------------------ */
+async function viewUsers() {
+  if (!can('users')) { location.hash = '#/'; return; }
+  const people = await API.profiles();
+  S.people = Object.fromEntries(people.map(p => [p.id, p]));
+  page(`<h1>Users & rights</h1>
+  <div class="card"><p class="muted">${DEMO ? 'In the live app you add people in Supabase → Authentication → Users → <b>Add user</b>.' : 'To add a person: Supabase Dashboard → Authentication → Users → <b>Add user</b> (e-mail + password). They appear here as Technician.'}
+  Choose a role to give its usual rights, then switch single rights on or off if needed.</p></div>
+  <div class="ulist">${people.map(p => `<div class="card ucard ${p.active === false ? 'off' : ''}">
+    <div class="grid3"><label>Name<input data-u="${p.id}" data-k="full_name" value="${esc(p.full_name)}"></label>
+      <label>Role<select data-u="${p.id}" data-k="role">${Object.entries(ROLE_LABEL).map(([k, v]) => `<option value="${k}" ${p.role === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+      <label class="chk inline"><input type="checkbox" data-u="${p.id}" data-k="active" ${p.active !== false ? 'checked' : ''}> Active (can sign in)</label></div>
+    <div class="rights">${RIGHTS.map(([r, l]) => { const on = hasRight({ ...p, active: true }, r), custom = p.rights && r in p.rights;
+      return `<label class="rt-chip ${on ? 'on' : ''} ${custom ? 'custom' : ''}"><input type="checkbox" data-u="${p.id}" data-r="${r}" ${on ? 'checked' : ''}>${l}</label>`; }).join('')}</div>
+    ${p.rights && Object.keys(p.rights).length ? `<button class="link" data-reset="${p.id}">Reset to ${esc(ROLE_LABEL[p.role])} defaults</button>` : `<span class="muted small">Using ${esc(ROLE_LABEL[p.role])} defaults</span>`}
+  </div>`).join('')}</div>`);
+  const upd = async (id, patch) => {
+    try { const p = await API.updateProfile(id, patch); S.people[p.id] = p; if (p.id === S.profile.id) S.profile = p; toast('Saved'); viewUsers(); }
+    catch (er) { toast(errMsg(er), true); viewUsers(); }
+  };
+  $$('[data-u]').forEach(el => el.onchange = () => {
+    const id = el.dataset.u, p = S.people[id];
+    if (el.dataset.r) {
+      const rights = { ...(p.rights || {}) }, def = (ROLE_RIGHTS[p.role] || []).includes(el.dataset.r);
+      if (el.checked === def) delete rights[el.dataset.r]; else rights[el.dataset.r] = el.checked;
+      return upd(id, { rights: Object.keys(rights).length ? rights : null });
+    }
+    upd(id, { [el.dataset.k]: el.type === 'checkbox' ? el.checked : el.value });
+  });
+  $$('[data-reset]').forEach(b => b.onclick = () => upd(b.dataset.reset, { rights: null }));
+}
+
+/* ----------------------------- account ----------------------------- */
+function viewAccount() {
+  page(`<h1>My account</h1>
+  <div class="card form">
+    <p><b>${esc(S.profile.full_name)}</b> – ${esc(ROLE_LABEL[S.profile.role])}</p>
+    <label>Display name<input id="nm" value="${esc(S.profile.full_name)}"></label>
+    ${DEMO ? '' : '<label>New password<input id="pw" type="password" autocomplete="new-password"></label>'}
+    <div class="actions"><button class="btn" id="out">Sign out</button><button class="btn primary" id="sv">Save</button></div>
+  </div>
+  <div class="card menu narrow-only">
+    ${can('formats') ? `<a href="#/formats">${ic('doc')} Buyers & report formats</a><a href="#/methods">${ic('flask')} Test methods</a>` : ''}
+    ${can('users') ? `<a href="#/users">${ic('users')} Users & rights</a>` : ''}
+    ${can('reports') ? `<a href="#/reports">${ic('chart')} Summary reports</a>` : ''}
+  </div>
+  <div class="card"><h2>My rights</h2><div class="rights">${RIGHTS.map(([r, l]) => `<span class="rt-chip ${can(r) ? 'on' : ''}">${l}</span>`).join('')}</div></div>
+  ${DEMO ? '<div class="card"><p class="muted small">Demo data: about 60 days of example samples were created so the reports have something to show.</p><button class="btn bad" id="wipe">Clear demo data</button></div>' : ''}`);
+  $('#sv').onclick = async () => {
+    try {
+      const p = await API.updateProfile(S.profile.id, { full_name: $('#nm').value }); S.profile = S.people[p.id] = p;
+      if ($('#pw')?.value) await API.updatePassword($('#pw').value);
+      toast('Saved'); shell(); router();
+    } catch (er) { toast(errMsg(er), true); }
+  };
+  $('#out').onclick = async () => { await API.signOut(); S.user = null; location.hash = '#/'; viewLogin(); };
+  $('#wipe') && ($('#wipe').onclick = async () => { if (await ask('Delete all demo data? Fresh example data is created at the next sign-in.')) { try { localStorage.removeItem('naturub_lab_demo_v3'); } catch (e) { /* ignore */ } location.reload(); } });
+}
+
+/* ------------------------------ start ------------------------------ */
+window.addEventListener('hashchange', router);
+(async () => {
+  try {
+    S.user = await API.init();
+    API.onAuth(ev => {
+      if (ev === 'SIGNED_OUT') { S.user = null; viewLogin(); }
+      if (ev === 'PASSWORD_RECOVERY') { location.hash = '#/account'; toast('Type a new password and press Save'); }
+    });
+    if (S.user) await afterLogin(); else viewLogin();
+  } catch (e) {
+    console.error(e);
+    document.body.innerHTML = `<div class="login"><div class="login-card bad">Could not start: ${esc(errMsg(e))}<br>Check SUPABASE_URL and SUPABASE_ANON_KEY in config.js.</div></div>`;
+  }
+  if ('serviceWorker' in navigator && location.protocol === 'https:' && !window.__INLINE__) navigator.serviceWorker.register('sw.js').catch(() => { });
+})();
