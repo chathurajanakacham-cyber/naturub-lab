@@ -293,13 +293,33 @@ function supaApi() {
   return {
     async init() {
       const { createClient } = await import('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm');
+      // a password-reset link brings "type=recovery" in the address
+      if (/type=recovery/.test(location.hash + location.search)) S.recovery = true;
       sb = createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY);
+      // listen before the session is read, so the PASSWORD_RECOVERY signal is not missed
+      sb.auth.onAuthStateChange(ev => {
+        if (ev === 'PASSWORD_RECOVERY') S.recovery = true;
+        if (ev === 'SIGNED_OUT' && S.user) { S.user = null; viewLogin(); }
+      });
       const { data } = await sb.auth.getSession();
+      if (S.recovery && /access_token|type=recovery/.test(location.hash)) history.replaceState(null, '', location.pathname + '#/');
       return data.session?.user || null;
     },
-    async signIn(email, password) { const { data, error } = await sb.auth.signInWithPassword({ email, password }); if (error) throw error; return data.user; },
+    async signIn(email, password) {
+      const { data, error } = await sb.auth.signInWithPassword({ email: email.trim(), password });
+      if (error) {
+        const m = error.message || '';
+        if (/invalid login/i.test(m)) throw new Error('E-mail or password is not correct. Check Caps Lock, or ask the administrator to set a new password for you (Users & rights → Set password).');
+        if (/not confirmed/i.test(m)) throw new Error('This e-mail is not confirmed yet. The administrator can confirm it by setting a password for you (Users & rights → Set password), or in Supabase.');
+        if (/rate limit|too many/i.test(m)) throw new Error('Too many tries. Wait a few minutes and try again.');
+        throw error;
+      }
+      return data.user;
+    },
+    async setUserPassword(id, password) { const { error } = await sb.rpc('admin_set_password', { p_user: id, p_password: password }); if (error) throw error; },
+    async userLogins() { const { data, error } = await sb.rpc('user_logins'); if (error) return {}; return Object.fromEntries((data || []).map(r => [r.id, r])); },
     async signOut() { await sb.auth.signOut(); },
-    async resetPassword(email) { const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname }); if (error) throw error; },
+    async resetPassword(email) { const { error } = await sb.auth.resetPasswordForEmail(email.trim(), { redirectTo: location.origin + location.pathname }); if (error) throw error; },
     async updatePassword(password) { const { error } = await sb.auth.updateUser({ password }); if (error) throw error; },
     async profiles() { return one(await sb.from('profiles').select('*').order('full_name')); },
     async updateProfile(id, patch) { return one(await sb.from('profiles').update(patch).eq('id', id).select().single()); },
@@ -334,7 +354,7 @@ function supaApi() {
     },
     async removePhoto(path) { await sb.storage.from('specimens').remove([path]); },
     subscribe(cb) { const ch = sb.channel('samples-live').on('postgres_changes', { event: '*', schema: 'public', table: 'samples' }, cb).subscribe(); return () => sb.removeChannel(ch); },
-    onAuth(cb) { sb.auth.onAuthStateChange(ev => cb(ev)); },
+    onAuth() { },
   };
 }
 
@@ -389,6 +409,8 @@ function demoApi() {
     async removePhoto() { },
     subscribe() { return () => { }; },
     onAuth() { },
+    async setUserPassword() { },
+    async userLogins() { return {}; },
     hasData() { return load().samples.length > 0; },
     seed() { seedDemo(load()); save(); },
   };
@@ -586,9 +608,27 @@ function viewLogin() {
     };
     $('#forgot').onclick = async () => {
       const em = $('[name=email]').value; if (!em) return ($('#lerr').textContent = 'Type your e-mail first');
-      try { await API.resetPassword(em); toast('Password reset e-mail sent'); } catch (er) { $('#lerr').textContent = errMsg(er); }
+      try {
+        await API.resetPassword(em);
+        $('#lerr').innerHTML = '<span class="okmsg">If this e-mail has an account, a reset link is on its way. Open it on this device. No e-mail after 5 minutes (check spam)? Ask the administrator to set a new password for you – it is quicker.</span>';
+      } catch (er) { $('#lerr').textContent = /rate limit/i.test(errMsg(er)) ? 'Too many reset e-mails were sent in the last hour. Ask the administrator to set a new password for you.' : errMsg(er); }
     };
   }
+}
+
+/* opened from a password-reset e-mail */
+function viewSetPassword() {
+  document.body.innerHTML = `<div class="login"><div class="login-art"><div class="stripes"><i></i><i></i><i></i></div></div>
+    <div class="login-card"><img src="${esc(LOGO)}" alt="Naturub" class="login-logo"><h1>Set a new password</h1>
+      <form id="spf"><label>New password (at least 6 characters)<input name="p1" type="password" autocomplete="new-password" minlength="6" required></label>
+        <label>Type it again<input name="p2" type="password" autocomplete="new-password" minlength="6" required></label>
+        <button class="btn primary wide">Save password and continue</button></form><div id="lerr" class="err"></div></div></div><div id="toast" class="toast"></div>`;
+  $('#spf').onsubmit = async e => {
+    e.preventDefault(); const f = new FormData(e.target);
+    if (f.get('p1') !== f.get('p2')) { $('#lerr').textContent = 'The two passwords are not the same.'; return; }
+    try { await API.updatePassword(f.get('p1')); S.recovery = false; toast('Password saved'); await afterLogin(); }
+    catch (er) { $('#lerr').textContent = errMsg(er); }
+  };
 }
 
 async function afterLogin() {
@@ -1517,12 +1557,15 @@ async function viewMethodEdit(code) {
 /* ------------------------------ users ------------------------------ */
 async function viewUsers() {
   if (!can('users')) { location.hash = '#/'; return; }
-  const people = await API.profiles();
+  const [people, logins] = await Promise.all([API.profiles(), API.userLogins()]);
   S.people = Object.fromEntries(people.map(p => [p.id, p]));
+  const loginInfo = p => { const l = logins[p.id]; if (!l) return '';
+    return `<div class="ulogin"><b>${esc(l.email)}</b> · ${l.confirmed ? 'e-mail confirmed' : '<span class="warn">e-mail NOT confirmed</span>'} · ${l.last_sign_in ? 'last sign-in ' + fmtDT(l.last_sign_in) : 'never signed in'}</div>`; };
   page(`<h1>Users & rights</h1>
   <div class="card"><p class="muted">${DEMO ? 'In the live app you add people in Supabase → Authentication → Users → <b>Add user</b>.' : 'To add a person: Supabase Dashboard → Authentication → Users → <b>Add user</b> (e-mail + password). They appear here as Technician.'}
   Choose a role to give its usual rights, then switch single rights on or off if needed.</p></div>
   <div class="ulist">${people.map(p => `<div class="card ucard ${p.active === false ? 'off' : ''}">
+    <div class="row-between">${loginInfo(p) || '<span></span>'}<button class="btn small" data-setpw="${p.id}">Set password</button></div>
     <div class="grid3"><label>Name<input data-u="${p.id}" data-k="full_name" value="${esc(p.full_name)}"></label>
       <label>Role<select data-u="${p.id}" data-k="role">${Object.entries(ROLE_LABEL).map(([k, v]) => `<option value="${k}" ${p.role === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
       <label class="chk inline"><input type="checkbox" data-u="${p.id}" data-k="active" ${p.active !== false ? 'checked' : ''}> Active (can sign in)</label></div>
@@ -1544,6 +1587,16 @@ async function viewUsers() {
     upd(id, { [el.dataset.k]: el.type === 'checkbox' ? el.checked : el.value });
   });
   $$('[data-reset]').forEach(b => b.onclick = () => upd(b.dataset.reset, { rights: null }));
+  $$('[data-setpw]').forEach(b => b.onclick = async () => {
+    const p = S.people[b.dataset.setpw];
+    const pw = await modal(`<h3>Set a new password for ${esc(p.full_name)}</h3>
+      <p class="muted small">Give this password to the person; they can change it later under More → My account. This also confirms their e-mail.</p>
+      <label>New password (at least 6 characters)<input id="npw" type="text" autocomplete="off" minlength="6"></label>`,
+      d => { const v = d.querySelector('#npw').value; if (v.length < 6) { d.querySelector('#npw').focus(); return undefined; } return v; });
+    if (!pw) return;
+    try { await API.setUserPassword(p.id, pw); toast('Password set for ' + p.full_name); viewUsers(); }
+    catch (er) { toast(/function|does not exist|schema cache/i.test(errMsg(er)) ? 'Run the new supabase/schema.sql in Supabase first (SQL Editor).' : errMsg(er), true); }
+  });
 }
 
 /* ------------------------------ help ------------------------------- */
@@ -1625,11 +1678,8 @@ window.addEventListener('hashchange', router);
 (async () => {
   try {
     S.user = await API.init();
-    API.onAuth(ev => {
-      if (ev === 'SIGNED_OUT') { S.user = null; viewLogin(); }
-      if (ev === 'PASSWORD_RECOVERY') { location.hash = '#/account'; toast('Type a new password and press Save'); }
-    });
-    if (S.user) await afterLogin(); else viewLogin();
+    if (S.user && S.recovery) viewSetPassword();
+    else if (S.user) await afterLogin(); else viewLogin();
   } catch (e) {
     console.error(e);
     document.body.innerHTML = `<div class="login"><div class="login-card bad">Could not start: ${esc(errMsg(e))}<br>Check SUPABASE_URL and SUPABASE_ANON_KEY in config.js.</div></div>`;

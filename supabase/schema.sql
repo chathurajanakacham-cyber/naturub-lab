@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 4
+--  Supabase database schema  –  version 5
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -80,6 +80,40 @@ end $$;
 drop trigger if exists profiles_protect_role on public.profiles;
 create trigger profiles_protect_role before update on public.profiles
   for each row execute function public.protect_role();
+
+-- Administrator can set a password for any user (no e-mail needed).
+-- It also confirms the user's e-mail so they can sign in at once.
+create extension if not exists pgcrypto with schema extensions;
+
+create or replace function public.admin_set_password(p_user uuid, p_password text)
+returns void language plpgsql security definer set search_path = public, extensions, auth as $$
+begin
+  if not public.has_right('users') then
+    raise exception 'Only an administrator can set passwords';
+  end if;
+  if length(coalesce(p_password,'')) < 6 then
+    raise exception 'The password must have at least 6 characters';
+  end if;
+  update auth.users
+     set encrypted_password = extensions.crypt(p_password, extensions.gen_salt('bf')),
+         email_confirmed_at = coalesce(email_confirmed_at, now()),
+         updated_at = now()
+   where id = p_user;
+  if not found then raise exception 'User not found'; end if;
+end $$;
+revoke all on function public.admin_set_password(uuid, text) from public, anon;
+grant execute on function public.admin_set_password(uuid, text) to authenticated;
+
+-- E-mail, confirmed and last sign-in of each user, for the Users page (administrator only)
+create or replace function public.user_logins()
+returns table (id uuid, email text, confirmed boolean, last_sign_in timestamptz)
+language plpgsql stable security definer set search_path = public, auth as $$
+begin
+  if not public.has_right('users') then return; end if;
+  return query select u.id, u.email::text, u.email_confirmed_at is not null, u.last_sign_in_at from auth.users u;
+end $$;
+revoke all on function public.user_logins() from public, anon;
+grant execute on function public.user_logins() to authenticated;
 
 -- ---------- 2. Buyer report formats (made in the app) ------------------
 create table if not exists public.buyer_formats (

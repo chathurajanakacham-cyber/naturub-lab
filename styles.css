@@ -397,3 +397,6 @@ h1 { font-size: 1.6rem; }
 .nav a.narrow-only { display: none; }
 @media (max-width: 900px) { .nav a.narrow-only { display: flex; } }
 .list .empty { grid-column: 1 / -1; }
+.ulogin { font-size: .84rem; color: var(--muted); }
+.ulogin b { color: var(--ink); } .ulogin .warn { color: var(--bad); font-weight: 700; }
+.okmsg { color: var(--ok); }
