@@ -1247,7 +1247,7 @@ async function viewReport(id) {
     </div>
     <footer class="rfoot">The results relate only to the items tested. This report shall not be reproduced except in full without the written approval of the laboratory. · ${esc(s.report_no)} · Printed ${fmtDT(new Date())}</footer>
   </article>`);
-  $('#prt').onclick = () => { try { window.print(); } catch (e) { toast('Printing is not available here', true); } };
+  $('#prt').onclick = () => printAs([s.report_no, s.buyer_name, s.reference_no].map(safeName).filter(Boolean).join('_'));
 }
 
 /* -------------------------- summary reports ------------------------ */
@@ -1671,13 +1671,47 @@ function afterPointer(fn) {
   document.addEventListener('pointerup', h, true);
 }
 
+/* print with a chosen PDF file name (the browser uses the page title) */
+function printAs(name) {
+  const t = document.title; document.title = name;
+  const back = () => { document.title = t; window.removeEventListener('afterprint', back); };
+  window.addEventListener('afterprint', back);
+  try { window.print(); } catch (e) { toast('Printing is not available here', true); }
+  setTimeout(back, 60000);
+}
+const loadScript = src => new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+async function loadPdfjs() {
+  if (window.pdfjsLib) return window.pdfjsLib;
+  const srcs = (window.__INLINE__ ? [] : [['vendor/pdf.min.js', 'vendor/pdf.worker.min.js']])
+    .concat([['https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js', 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js']]);
+  for (const [s, w] of srcs) { try { await loadScript(s); if (window.pdfjsLib) { window.pdfjsLib.GlobalWorkerOptions.workerSrc = w; return window.pdfjsLib; } } catch (e) { /* next */ } }
+  throw new Error('Could not load the PDF reader – check the internet connection');
+}
+/* text of a PDF as lines (top to bottom) and as positioned phrases (pieces that touch are joined) */
+async function readPdf(file) {
+  const pdfjs = await loadPdfjs();
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+  const lines = [], items = [];
+  for (let p = 1; p <= doc.numPages; p++) {
+    const tc = await (await doc.getPage(p)).getTextContent(), rows = {}, off = (doc.numPages - p) * 10000;
+    tc.items.forEach(it => { if (it.str === undefined) return; const y = Math.round(it.transform[5]); (rows[y] = rows[y] || []).push({ x: it.transform[4], w: it.width || 0, s: it.str }); });
+    Object.keys(rows).map(Number).sort((a, b) => b - a).forEach(y => {
+      const row = rows[y].sort((a, b) => a.x - b.x), phrases = [];
+      row.forEach(it => { const last = phrases[phrases.length - 1];
+        if (last && it.x - (last.x + last.w) < 2.5) { last.s += it.s; last.w = it.x + it.w - last.x; } else phrases.push({ ...it }); });
+      phrases.forEach(ph => { ph.s = ph.s.replace(/\s+/g, ' ').trim(); if (ph.s) items.push({ str: ph.s, x: Math.round(ph.x), y: y + off }); });
+      const line = phrases.map(ph => ph.s).filter(Boolean).join(' ').trim(); if (line) lines.push(line);
+    });
+  }
+  return { lines, items };
+}
+
 /* ------------------------------ excel ------------------------------- */
 async function loadXlsx() {
   if (window.XLSX) return window.XLSX;
   // the app's own copy first (vendor/), the public CDN as a fallback
-  const tryLoad = src => new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
   for (const src of (window.__INLINE__ ? [] : ['vendor/xlsx.full.min.js']).concat('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js')) {
-    try { await tryLoad(src); if (window.XLSX) return window.XLSX; } catch (e) { /* try next */ }
+    try { await loadScript(src); if (window.XLSX) return window.XLSX; } catch (e) { /* try next */ }
   }
   throw new Error('Could not load the Excel tool – check the internet connection');
 }
@@ -1751,17 +1785,44 @@ async function viewYarns() {
 }
 
 /* ---------------------------- specifications -------------------------- */
-const SPEC_METHODS = {
-  'ASTM D 4964': { unit: 'lbf', points: [30, 50, 70], extTol: 10, extType: '%' },
-  'ISO 20932-3': { unit: 'kgf', points: [40], extTol: 20, extType: 'abs' },
-};
+/* the spec's stretch & recovery block follows one Stretch & Recovery test method */
+const stretchMethods = () => Object.values(S.methods).filter(m => m.active !== false && !m.stage && (m.cat === 'ELONGATION & MODULUS' || /^STRETCH/.test(m.code || '')));
+const loadUnit = m => { const p = (m.params || []).find(x => x.key === 'load'); const u = p && /\(([^)]+)\)/.exec(p.label); return u ? u[1].replace(/^lbs$/, 'lbf') : 'lbf'; };
+function stretchFromMethod(m, old) {
+  const prev = Object.fromEntries((old?.lines || []).map(l => [l.name, l]));
+  return { code: m.code || '', method: m.method, title: m.title, load: old?.load ?? '', unit: old && old.code === m.code ? old.unit : loadUnit(m),
+    lines: m.tests.map(t => { const o = prev[t.name];
+      return { name: t.name, unit: t.unit, kind: t.kind === 'min' ? 'min' : t.kind === 'claim' ? 'claim' : 'data', nominal: o?.nominal ?? null,
+        tol: num(t.req?.tol), tolType: t.req?.tolType || '%', min: t.kind === 'min' ? (o?.min ?? num(t.req?.min)) : null }; }) };
+}
+function lineRange(l) {
+  if (l.kind !== 'claim') return null;
+  const n = num(l.nominal), t = num(l.tol); if (n === null || t === null) return null;
+  const d = /modulus/i.test(l.name) ? 3 : 2;
+  return l.tolType === '%' ? { min: rN(n * (1 - t / 100), d), max: rN(n * (1 + t / 100), d) } : { min: rN(n - t, d), max: rN(n + t, d) };
+}
+/* specs saved before version 7 kept modulus and extension apart */
+function specMigrate(d) {
+  const m = d.modulus || {}, x = d.extension || {}, iso = /iso/i.test(m.method || x.method || '');
+  d.stretch = { code: iso ? 'STRETCH_ISO' : 'STRETCH_ASTM', method: m.method || x.method || (iso ? 'ISO 20932' : 'ASTM D4964'), title: 'Stretch & Modulus', load: m.load || '', unit: m.unit || (iso ? 'kgf' : 'lbf'),
+    lines: [{ name: 'Extension', unit: '%', kind: 'claim', nominal: x.nominal ?? null, tol: num(x.tol), tolType: x.tolType || '%' },
+      ...(m.points || []).map(pt => ({ name: `Modulus at ${pt.at}%`, unit: m.unit, kind: 'claim', nominal: pt.nominal ?? null, tol: num(m.tol) ?? 25, tolType: '%' }))] };
+  delete d.modulus; delete d.extension;
+}
+function specData(raw) {
+  const d = { ...specDefault(), ...(raw || {}) };
+  if (!d.stretch && (d.modulus || d.extension)) specMigrate(d);
+  if (!d.stretch) d.stretch = S.methods.STRETCH_ASTM ? stretchFromMethod(S.methods.STRETCH_ASTM) : { code: '', method: '', title: '', load: '', unit: 'lbf', lines: [] };
+  return d;
+}
+const safeName = s => String(s || '').replace(/[^\p{L}\p{N} ._-]+/gu, ' ').replace(/\s+/g, ' ').trim();
+const specFileName = (sp, d) => [sp.ref_no, sp.buyer, d.sampleReq].map(safeName).filter(Boolean).join('_') || 'Specification';
 function specDefault() {
   return {
     construction: 'Knitted', gauge: '',
     width: { nominal: null, tol: null, auto: true },
     weight: { nominal: null, tol: 5 }, picks: '',
-    modulus: { method: 'ASTM D 4964', load: '', unit: 'lbf', tol: 25, points: [30, 50, 70].map(at => ({ at, nominal: null })) },
-    extension: { method: 'ASTM D 4964', nominal: null, tol: 10, tolType: '%' },
+    sampleReq: '', sampleId: '',
     composition: [], yarns: [{ role: 'Warp', desc: '', material: 'Nylon', weight: null }, { role: 'Weft', desc: '', material: 'Nylon', weight: null }, { role: 'Elastane', desc: '', material: 'Spandex', weight: null }],
     warp: '', weft: '', elastane: '', joints: '', fastness: 'ISO Standard',
     shrinkMethod: 'AATCC 135', shrinkage: '', finishing: 'None', logo: [], remarks: '',
@@ -1770,11 +1831,6 @@ function specDefault() {
 }
 const rN = (n, d) => (n === null || n === undefined || isNaN(n) ? null : Math.round(n * 10 ** d) / 10 ** d);
 const specWidthTol = w => (w.auto ? (num(w.nominal) === null ? null : widthTol(num(w.nominal))) : num(w.tol));
-const modRange = (m, n) => (num(n) === null ? null : { min: rN(num(n) * (1 - num(m.tol) / 100), 3), max: rN(num(n) * (1 + num(m.tol) / 100), 3) });
-function extRange(x) {
-  const n = num(x.nominal), t = num(x.tol); if (n === null || t === null) return null;
-  return x.tolType === '%' ? { min: rN(n * (1 - t / 100), 2), max: rN(n * (1 + t / 100), 2) } : { min: rN(n - t, 2), max: rN(n + t, 2) };
-}
 /* composition from yarn weights; covered yarns are split with their reference % */
 function calcComposition(yarns, decimals = 0) {
   const tot = {}; let sum = 0, missing = [];
@@ -1807,7 +1863,7 @@ async function viewSpecs() {
     const rows = list.filter(s => !q || [s.ref_no, s.description, s.buyer, s.data?.construction, compText(s.data?.composition)].join(' ').toLowerCase().includes(q));
     $('#slist').innerHTML = rows.map(s => `<div class="card fcard">
       <div class="row-between"><div><b class="rno">${esc(s.ref_no)}</b> <span class="badge ${s.status === 'Issued' ? 'st-approved' : 'st-received'}">${esc(s.status)}</span><div>${esc(s.description || '')}</div>
-        <div class="muted small">${esc(s.buyer || '')}${s.buyer ? ' · ' : ''}${esc(compText(s.data?.composition))} · created ${fmtDate(s.data?.date || s.created_at)}</div></div>
+        <div class="muted small">${esc(s.buyer || '')}${s.buyer ? ' · ' : ''}${s.data?.sampleReq ? 'Sample ' + esc(s.data.sampleReq) + ' · ' : ''}${esc(compText(s.data?.composition))} · created ${fmtDate(s.data?.date || s.created_at)}</div></div>
       <div class="fbtns"><a class="btn small" href="#/spec/${s.id}">${edit ? 'Open' : 'View'}</a><a class="btn small" href="#/specp/${s.id}">Print</a>${edit ? `<button class="btn small" data-scopy="${s.id}">Copy</button>` : ''}</div></div></div>`).join('') || '<div class="empty">No specifications yet.</div>';
     $('#scnt').textContent = rows.length + ' specification' + (rows.length === 1 ? '' : 's');
     $$('[data-scopy]').forEach(b => b.onclick = async () => {
@@ -1823,10 +1879,10 @@ async function viewSpecs() {
     <div id="slist" class="flist"></div>`);
   $('#sq').oninput = e => draw(e.target.value);
   $('#sxl').onclick = () => downloadXlsx(`specifications-${new Date().toISOString().slice(0, 10)}.xlsx`, [{ name: 'Specifications', rows: [
-    ['Reference no.', 'Description', 'Buyer', 'Status', 'Woven / Knitted', 'Gauge', 'Width (mm)', 'Width tol (mm)', 'Weight /100 cm (g)', 'Weight tol %', 'Picks /cm', 'Composition', 'Modulus method', 'Load', 'Modulus points (nominal)', 'Extension method', 'Extension nominal %', 'Extension min', 'Extension max', 'Warp yarn', 'Weft yarn', 'Elastane', 'Joints', 'Colour fastness', 'Shrinkage', 'Finishing route', 'Date created'],
-    ...list.map(s => { const d = { ...specDefault(), ...s.data }, er = extRange(d.extension) || {};
-      return [s.ref_no, s.description, s.buyer, s.status, d.construction, d.gauge, num(d.width.nominal), specWidthTol(d.width), num(d.weight.nominal), num(d.weight.tol), d.picks, compText(d.composition), d.modulus.method, d.modulus.load ? d.modulus.load + ' ' + d.modulus.unit : '',
-        d.modulus.points.map(p => `${p.at}%: ${p.nominal ?? ''}`).join('; '), d.extension.method, num(d.extension.nominal), er.min ?? '', er.max ?? '', d.warp, d.weft, d.elastane, d.joints, d.fastness, `${d.shrinkage} [${d.shrinkMethod}]`, d.finishing, d.date]; })] }]);
+    ['Reference no.', 'Description', 'Buyer', 'Sample request no.', 'Status', 'Woven / Knitted', 'Gauge', 'Width (mm)', 'Width tol (mm)', 'Weight /100 cm (g)', 'Weight tol %', 'Picks /cm', 'Composition', 'Stretch & recovery method', 'Load', 'Stretch & recovery (nominal, min – max)', 'Warp yarn', 'Weft yarn', 'Elastane', 'Joints', 'Colour fastness', 'Shrinkage', 'Finishing route', 'Date created'],
+    ...list.map(s => { const d = specData(s.data), st = d.stretch;
+      return [s.ref_no, s.description, s.buyer, d.sampleReq, s.status, d.construction, d.gauge, num(d.width.nominal), specWidthTol(d.width), num(d.weight.nominal), num(d.weight.tol), d.picks, compText(d.composition), `${st.title} [${st.method}]`, st.load ? st.load + ' ' + st.unit : '',
+        st.lines.map(l => { const r = lineRange(l); return `${l.name}: ${l.kind === 'min' ? 'Min ' + (l.min ?? '') : (l.nominal ?? '')}${r ? ` (${r.min} – ${r.max})` : ''}`; }).join('; '), d.warp, d.weft, d.elastane, d.joints, d.fastness, `${d.shrinkage} [${d.shrinkMethod}]`, d.finishing, d.date]; })] }]);
   draw('');
 }
 
@@ -1836,13 +1892,14 @@ async function viewSpecEdit(id) {
   await loadYarns();
   const isNew = id === 'new';
   const sp = isNew ? { ref_no: '', description: '', buyer: '', status: 'Draft', data: specDefault(), images: [] } : await API.getSpec(id);
-  sp.data = { ...specDefault(), ...sp.data }; sp.images = sp.images || [];
+  sp.data = specData(sp.data); sp.images = sp.images || [];
   const d = sp.data, FIB = window.LAB.FIBERS;
   let dirty = false;
   const matOpts = v => `<optgroup label="Fiber">${FIB.map(f => `<option value="${esc(f)}" ${v === f ? 'selected' : ''}>${esc(f)}</option>`).join('')}</optgroup>
     <optgroup label="Covered yarn (split by reference %)">${S.yarnRefs.filter(r => r.active !== false).map(r => `<option value="ref:${r.id}" ${v === 'ref:' + r.id ? 'selected' : ''}>${esc(yarnLabel(r))}</option>`).join('')}</optgroup>`;
   const draw = () => {
-    const y0 = window.scrollY, wt = specWidthTol(d.width), er = extRange(d.extension), calc = calcComposition(d.yarns, +d.decimals || 0);
+    const y0 = window.scrollY, wt = specWidthTol(d.width), calc = calcComposition(d.yarns, +d.decimals || 0), st = d.stretch;
+    const sms = stretchMethods(); if (st.code && !sms.some(m => m.code === st.code)) sms.unshift({ code: st.code, title: st.title, method: st.method });
     const compSum = d.composition.reduce((a, x) => a + (num(x.pct) || 0), 0);
     page(`<div class="row-between"><a class="link" href="#/specs">← Specifications</a><div class="fbtns">
         ${isNew ? '' : `<a class="btn" href="#/specp/${sp.id}">${ic('doc')} Print / PDF</a>`}<button class="btn primary" id="ssave">Save specification</button></div></div>
@@ -1855,7 +1912,14 @@ async function viewSpecEdit(id) {
         <label>Woven / Knitted<input data-d="construction" list="constr" value="${esc(d.construction)}"></label>
         <label>Gauge<input data-d="gauge" value="${esc(d.gauge)}"></label>
         <label>Date created<input type="date" data-d="date" value="${esc(d.date)}"></label>
-      </div><datalist id="constr">${['Knitted', 'Woven', 'Jacquard', 'Crochet', 'Braided'].map(o => `<option value="${o}">`).join('')}</datalist>
+        <label>Sample request no.<input data-d="sampleReq" value="${esc(d.sampleReq || '')}" placeholder="e.g. NAE-LAB-26-00012"></label>
+      </div>
+      <p class="muted small">PDF file name: <b id="sfn">${esc(specFileName(sp, d))}.pdf</b></p><datalist id="constr">${['Knitted', 'Woven', 'Jacquard', 'Crochet', 'Braided'].map(o => `<option value="${o}">`).join('')}</datalist>
+    </section>
+
+    <section class="card importcard"><div class="row-between"><div><h2>Fill from a lab test report</h2>
+        <p class="muted small">Takes the reference no., buyer, sample request no., weight per meter, width and the stretch &amp; recovery results with their method.${d.sampleReq ? ` Linked report: <b>${esc(d.sampleReq)}</b>` : ''}</p></div>
+      <div class="fbtns"><button class="btn" id="impick">${ic('list')} Choose a report</button><label class="btn"><input type="file" accept="application/pdf,.pdf" id="impdf" hidden> ${ic('doc')} Upload report PDF</label></div></div>
     </section>
 
     <section class="card"><h2>Width, weight and picks</h2>
@@ -1872,25 +1936,23 @@ async function viewSpecEdit(id) {
       <p class="calcline">Width <b>${esc(d.width.nominal ?? '—')} mm ± ${wt === null ? '—' : (+wt).toFixed(1)} mm</b> · Weight <b>${esc(d.weight.nominal ?? '—')} g ± ${esc(d.weight.tol ?? '—')}%</b>${num(d.weight.nominal) !== null && num(d.weight.tol) !== null ? ` (${rN(num(d.weight.nominal) * (1 - num(d.weight.tol) / 100), 3)} – ${rN(num(d.weight.nominal) * (1 + num(d.weight.tol) / 100), 3)} g)` : ''}</p>
     </section>
 
-    <section class="card"><h2>Modulus and extension</h2>
+    <section class="card"><h2>Stretch &amp; recovery</h2>
       <div class="grid4">
-        <label>Modulus method<input data-p="modulus.method" list="smeth" value="${esc(d.modulus.method)}"></label>
-        <label>Load<input data-p="modulus.load" inputmode="decimal" value="${esc(d.modulus.load)}"></label>
-        <label>Unit<input data-p="modulus.unit" list="sunit" value="${esc(d.modulus.unit)}"></label>
-        <label>Modulus ± tolerance (%)<input data-p="modulus.tol" inputmode="decimal" value="${esc(d.modulus.tol)}"></label>
-      </div>
-      <datalist id="smeth">${Object.keys(SPEC_METHODS).map(m => `<option value="${m}">`).join('')}</datalist><datalist id="sunit"><option value="lbf"><option value="kgf"><option value="N"></datalist>
-      <div class="scroll"><table class="dtable mtable"><thead><tr><th>At extension (%)</th><th>Nominal (${esc(d.modulus.unit)})</th><th>Minimum</th><th>Maximum</th><th></th></tr></thead><tbody>
-        ${d.modulus.points.map((p, i) => { const r = modRange(d.modulus, p.nominal) || {}; return `<tr><td><input data-mp="${i}" data-k="at" inputmode="decimal" value="${esc(p.at)}" class="w4"></td><td><input data-mp="${i}" data-k="nominal" inputmode="decimal" value="${esc(p.nominal ?? '')}" class="w6"></td><td>${r.min ?? '—'}</td><td>${r.max ?? '—'}</td><td><button class="link bad" data-mpdel="${i}">Remove</button></td></tr>`; }).join('')}
+        <label class="span2">Test method (from Test methods → Stretch &amp; Recovery)<select data-sm="code">${sms.map(m => `<option value="${esc(m.code)}" ${m.code === st.code ? 'selected' : ''}>${esc(m.title)} [${esc(m.method)}]</option>`).join('')}</select></label>
+        <label>Load<input data-st2="load" inputmode="decimal" value="${esc(st.load ?? '')}"></label>
+        <label>Load unit<input data-st2="unit" list="sunit" value="${esc(st.unit ?? '')}"></label>
+      </div><datalist id="sunit"><option value="lbf"><option value="kgf"><option value="N"></datalist>
+      <div class="scroll"><table class="dtable mtable"><thead><tr><th>Result line</th><th>Nominal</th><th>± Tolerance</th><th>Tolerance in</th><th>Minimum</th><th>Maximum</th><th></th></tr></thead><tbody>
+        ${st.lines.map((l, i) => { const r = lineRange(l) || {}, a2 = k => `data-sl="${i}" data-k="${k}"`;
+          return `<tr><td><input ${a2('name')} value="${esc(l.name)}"><small class="muted">${esc(l.unit || '')}</small></td>
+            ${l.kind === 'min' ? `<td class="muted">—</td><td class="muted">—</td><td class="muted">—</td><td><input ${a2('min')} inputmode="decimal" value="${esc(l.min ?? '')}" class="w4"> ${esc(l.unit || '')}${l.result != null ? `<br><small class="muted">tested ${esc(l.result)}</small>` : ''}</td><td class="muted">—</td>`
+            : l.kind === 'data' ? `<td><input ${a2('nominal')} inputmode="decimal" value="${esc(l.nominal ?? '')}" class="w6"></td><td colspan="4" class="muted small">reported value</td>`
+            : `<td><input ${a2('nominal')} inputmode="decimal" value="${esc(l.nominal ?? '')}" class="w6"></td><td><input ${a2('tol')} inputmode="decimal" value="${esc(l.tol ?? '')}" class="w4"></td>
+               <td><select ${a2('tolType')}><option value="%" ${l.tolType === '%' ? 'selected' : ''}>% of nominal</option><option value="abs" ${l.tolType !== '%' ? 'selected' : ''}>± ${esc(l.unit || 'units')}</option></select></td><td><b>${r.min ?? '—'}</b></td><td><b>${r.max ?? '—'}</b></td>`}
+            <td><button class="link bad" data-sldel="${i}">Remove</button></td></tr>`; }).join('')}
       </tbody></table></div>
-      <button class="btn small" id="mpadd">+ Add modulus point</button>
-      <div class="grid4" style="margin-top:1rem">
-        <label>Extension method (CRE)<input data-p="extension.method" list="smeth" value="${esc(d.extension.method)}"></label>
-        <label>Nominal extension (%)<input data-p="extension.nominal" inputmode="decimal" value="${esc(d.extension.nominal ?? '')}"></label>
-        <label>± Tolerance<input data-p="extension.tol" inputmode="decimal" value="${esc(d.extension.tol ?? '')}"></label>
-        <label>Tolerance in<select data-p="extension.tolType"><option value="%" ${d.extension.tolType === '%' ? 'selected' : ''}>% of nominal</option><option value="abs" ${d.extension.tolType !== '%' ? 'selected' : ''}>% points (±)</option></select></label>
-      </div>
-      <p class="calcline">Extension: Minimum <b>${er?.min ?? '—'}</b> · Nominal <b>${esc(d.extension.nominal ?? '—')}</b> · Maximum <b>${er?.max ?? '—'}</b> %</p>
+      <div class="fbtns"><button class="btn small" id="sladdm">+ Modulus point</button><button class="btn small" id="sladdr">+ Recovery time</button><button class="btn small" id="sladdx">+ Other line</button></div>
+      <p class="muted small">Lines and tolerances come from the chosen test method (Test methods page) and can be changed for this specification.</p>
     </section>
 
     <section class="card"><h2>Yarns</h2>
@@ -1947,6 +2009,70 @@ async function viewSpecEdit(id) {
     $('#simgs').innerHTML = sp.images.map((im, i) => `<figure><img src="${esc(urls[im.path] || '')}" alt=""><input data-im="${i}" value="${esc(im.caption || '')}" placeholder="Caption (optional)"><button class="link bad" data-imdel="${i}">Remove</button></figure>`).join('') || '<p class="muted">No images yet.</p>';
   };
   const setPath = (path, v) => { const k = path.split('.'); let o = d; while (k.length > 1) o = o[k.shift()]; o[k[0]] = v; };
+  /* ---- fill from a lab test report ---- */
+  const applyReport = async s => {
+    const res = await API.results(s.id), R = Object.fromEntries(res.map(r => [r.test_id, r]));
+    const secs = s.tests?.sections || [], got = [];
+    const first = code => secs.find(x => x.code === code);
+    const val = t => R[t.id]?.value;
+    if (s.reference_no) { sp.ref_no = s.reference_no; got.push('reference no.'); }
+    if (s.buyer_name) { sp.buyer = s.buyer_name; got.push('buyer'); }
+    if (!sp.description && s.item_description) sp.description = s.item_description;
+    d.sampleReq = s.report_no; d.sampleId = s.id;
+    const w = first('WEIGHT'); if (w && num(val(w.tests[0])) !== null) { d.weight.nominal = num(val(w.tests[0])); got.push('weight per meter'); }
+    const wd = first('WIDTH'); if (wd && num(val(wd.tests[0])) !== null) { d.width.nominal = num(val(wd.tests[0])); got.push('width'); }
+    const ss = secs.find(x => x.cat === 'ELONGATION & MODULUS' || x.cat === 'STRETCHABILITY' || /^(STRETCH|TAPE)/.test(x.code || ''));
+    if (ss) {
+      const base = S.methods[ss.code] && !S.methods[ss.code].stage ? S.methods[ss.code] : ss;
+      d.stretch = stretchFromMethod({ ...base, code: ss.code, title: ss.title, method: ss.method, tests: ss.tests }, null);
+      d.stretch.load = s.params?.[ss.id]?.load || '';
+      d.stretch.lines.forEach((l, i) => { const t = ss.tests[i], r = R[t.id], v = num(r?.value);
+        if (l.kind === 'min') { l.min = num(r?.req?.min) ?? l.min; l.result = v; } else l.nominal = v;
+        if (l.kind === 'claim' && r?.req && num(r.req.tol) !== null) { l.tol = num(r.req.tol); l.tolType = r.req.tolType || l.tolType; } });
+      got.push(`stretch & recovery (${ss.method})`);
+    }
+    dirty = true; draw();
+    toast(`From ${s.report_no}: ${got.join(', ') || 'nothing found'}`);
+  };
+  const pickReport = async () => {
+    const list = (await API.listSamples()).filter(s => s.status !== 'received');
+    const rowsHtml = list.map(s => `<label class="chk mchk" data-q="${esc([s.report_no, s.reference_no, s.buyer_name, s.item_description, s.job_po].join(' ').toLowerCase())}"><input type="radio" name="rp" value="${s.id}">
+      <span><b>${esc(s.report_no)}</b> · ${esc(s.reference_no || '—')} · ${esc(s.buyer_name || '')}<br><small class="muted">${esc(s.item_description || '')} · ${esc(STAGES[s.stage]?.label)} · ${esc(STATUS[s.status].label)}</small></span></label>`).join('');
+    const pr = modal(`<h3>Choose the lab test report</h3><input id="rpq" type="search" placeholder="Search report no., reference, buyer, item…" style="margin-bottom:.6rem"><div class="mlist">${rowsHtml || '<p class="muted">No tested samples yet.</p>'}</div>`,
+      dd => { const c = dd.querySelector('input[name=rp]:checked'); return c ? c.value : undefined; });
+    const md = $$('.modal').pop(); $('#rpq', md).oninput = e => { const q = e.target.value.trim().toLowerCase(); $$('.mchk', md).forEach(x => (x.hidden = q && !x.dataset.q.includes(q))); };
+    const sid = await pr; if (!sid) return;
+    await applyReport(await API.getSample(sid));
+  };
+  const importPdf = async el => {
+    const file = el.files[0]; el.value = ''; if (!file) return;
+    try {
+      toast('Reading the report…');
+      const { lines, items } = await readPdf(file), text = lines.join('\n');
+      const mno = text.match(/NAE[^A-Za-z0-9]{0,3}LAB[^A-Za-z0-9]{0,3}(\d{2})[^A-Za-z0-9]{0,3}(\d{5})/), no = mno ? `NAE-LAB-${mno[1]}-${mno[2]}` : null;
+      const hit = no && (await API.listSamples()).find(s => s.report_no === no);
+      if (hit) return applyReport(await API.getSample(hit.id));
+      // not in this system: read the printed values
+      const norm = s => s.toLowerCase().replace(/\s+/g, '');
+      const below = label => { const L = items.find(i => norm(i.str) === norm(label)); if (!L) return '';
+        const c = items.filter(i => i !== L && i.y < L.y && L.y - i.y < 30 && Math.abs(i.x - L.x) < 8 && i.str.trim()).sort((a, b) => b.y - a.y); return c[0]?.str.trim() || ''; };
+      const clean = s => s.replace(/(?<=[A-Za-z0-9])[\uE000-\uF8FF](?=[A-Za-z0-9])/g, '-').replace(/[\uE000-\uF8FF]/g, '').trim();
+      const ref = clean(below('reference / format no.')), buyer = clean(below('buyer')), got = [];
+      if (ref && ref !== '—') { sp.ref_no = ref; got.push('reference no.'); }
+      if (buyer && buyer !== '—') { sp.buyer = buyer; got.push('buyer'); }
+      if (no) d.sampleReq = no;
+      const resOf = re => { const ln = lines.find(x => re.test(x) && /(PASS|FAIL|DATA)\s*$/.test(x)); if (!ln) return null; const m = ln.match(/(-?\d+(?:\.\d+)?)(?:\s*[–-]\s*(-?\d+(?:\.\d+)?))?\s*(?:[a-z%/]+\s*)?(PASS|FAIL|DATA)\s*$/i); return m ? num(m[2] ?? m[1]) : null; };
+      const wv = resOf(/^Weight\b/i); if (wv !== null) { d.weight.nominal = wv; got.push('weight per meter'); }
+      const meth = (text.match(/ASTM D ?4964|ISO 20932|LTD 06/i) || [])[0];
+      const mm = meth && stretchMethods().find(m => m.method.replace(/\s/g, '').toLowerCase() === meth.replace(/\s/g, '').toLowerCase());
+      if (mm) {
+        d.stretch = stretchFromMethod(mm, null);
+        d.stretch.lines.forEach(l => { const v = resOf(new RegExp('^' + l.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9])', 'i')); if (v !== null) { if (l.kind === 'min') l.result = v; else l.nominal = v; } });
+        got.push(`stretch & recovery (${mm.method})`);
+      }
+      dirty = true; draw(); toast(got.length ? 'Read from the PDF: ' + got.join(', ') : 'Could not find report values in this PDF', !got.length);
+    } catch (er) { toast(errMsg(er), true); }
+  };
   const save = async () => {
     if (!sp.ref_no.trim() || !(sp.description || '').trim()) { toast('Reference no. and Description are required', true); return false; }
     try {
@@ -1968,20 +2094,18 @@ async function viewSpecEdit(id) {
   app.onchange = async e => {
     const el = e.target, v = el.type === 'checkbox' ? el.checked : el.value, ds = el.dataset; dirty = true;
     if (el.id === 'simg') return uploadImgs(el);
-    if (ds.top) { sp[ds.top] = v; if (ds.top === 'ref_no') $('h1').textContent = v || 'New specification'; return; }
-    if (ds.d) { d[ds.d] = v; return; }
+    if (ds.top) { sp[ds.top] = v; if (ds.top === 'ref_no') $('h1').textContent = v || 'New specification'; const f = $('#sfn'); if (f) f.textContent = specFileName(sp, d) + '.pdf'; return; }
+    if (ds.d) { d[ds.d] = v; if (ds.d === 'sampleReq') { const f = $('#sfn'); if (f) f.textContent = specFileName(sp, d) + '.pdf'; } return; }
+    if (el.id === 'impdf') return importPdf(el);
     if (ds.p) {
       const numeric = /nominal|tol|load|decimals/.test(ds.p) && ds.p !== 'extension.tolType';
       setPath(ds.p, el.type === 'checkbox' ? v : numeric ? (v === '' ? null : v) : v);
-      if (ds.p === 'modulus.method' && SPEC_METHODS[v]) {
-        const M = SPEC_METHODS[v]; d.modulus.unit = M.unit;
-        if (d.modulus.points.every(p => num(p.nominal) === null)) d.modulus.points = M.points.map(at => ({ at, nominal: null }));
-        if (!d.extension.method || d.extension.method === Object.keys(SPEC_METHODS).find(k => k !== v)) { d.extension.method = v; d.extension.tol = M.extTol; d.extension.tolType = M.extType; }
-      }
-      if (ds.p === 'extension.method' && SPEC_METHODS[v]) { d.extension.tol = SPEC_METHODS[v].extTol; d.extension.tolType = SPEC_METHODS[v].extType; }
       return redraw();
     }
-    if (ds.mp !== undefined) { d.modulus.points[+ds.mp][ds.k] = v === '' ? null : v; return redraw(); }
+    if (ds.sm) { const m = S.methods[v]; if (m) { d.stretch = stretchFromMethod(m, d.stretch); } return redraw(); }
+    if (ds.st2) { d.stretch[ds.st2] = v; return; }
+    if (ds.sl !== undefined) { const l = d.stretch.lines[+ds.sl]; l[ds.k] = ['nominal', 'tol', 'min'].includes(ds.k) ? (v === '' ? null : num(v)) : v; return ds.k === 'name' ? undefined : redraw(); }
+
     if (ds.yr !== undefined) { d.yarns[+ds.yr][ds.k] = ds.k === 'weight' ? (v === '' ? null : v) : v; return ds.k === 'material' || ds.k === 'weight' ? redraw() : undefined; }
     if (ds.cp !== undefined) { d.composition[+ds.cp][ds.k] = ds.k === 'pct' ? num(v) : v; return ds.k === 'pct' ? redraw() : undefined; }
     if (ds.lg !== undefined) { d.logo[+ds.lg][ds.k] = v; return; }
@@ -1991,8 +2115,11 @@ async function viewSpecEdit(id) {
     const b = e.target.closest('button'); if (!b) return;
     const ds = b.dataset;
     if (b.id === 'ssave') { if (await save()) { toast('Specification saved'); if (isNew) location.hash = '#/spec/' + sp.id; else draw(); } return; }
-    if (b.id === 'mpadd') { d.modulus.points.push({ at: null, nominal: null }); draw(); }
-    if (ds.mpdel !== undefined) { d.modulus.points.splice(+ds.mpdel, 1); draw(); }
+    if (b.id === 'sladdm') { const n = await ask('Modulus at what % extension?', true); if (n) { d.stretch.lines.push({ name: `Modulus at ${n.replace('%', '')}%`, unit: d.stretch.unit, kind: 'claim', nominal: null, tol: 25, tolType: '%' }); draw(); } }
+    if (b.id === 'sladdr') { const n = await ask('Recovery after how long? (e.g. 30 secs, 1 min, 30 min)', true); if (n) { d.stretch.lines.push({ name: `Recovery – ${n}`, unit: '%', kind: 'min', min: 85 }); draw(); } }
+    if (b.id === 'sladdx') { const n = await ask('Name of the result line', true); if (n) { d.stretch.lines.push({ name: n, unit: '', kind: 'claim', nominal: null, tol: null, tolType: '%' }); draw(); } }
+    if (ds.sldel !== undefined) { d.stretch.lines.splice(+ds.sldel, 1); draw(); }
+    if (b.id === 'impick') { await pickReport(); }
     if (b.id === 'yradd') { d.yarns.push({ role: 'Other', desc: '', material: 'Polyester', weight: null }); draw(); }
     if (ds.yrdel !== undefined) { d.yarns.splice(+ds.yrdel, 1); draw(); }
     if (b.id === 'usecalc') { d.composition = calcComposition(d.yarns, +d.decimals || 0).lines.map(({ fiber, pct }) => ({ fiber, pct })); dirty = true; draw(); toast('Composition filled from the calculator'); }
@@ -2009,24 +2136,29 @@ async function viewSpecEdit(id) {
 /* printable specification sheet (same layout as the lab's Excel sheets) */
 async function viewSpecPrint(id) {
   page('<div class="loading">Loading…</div>');
-  const sp = await API.getSpec(id), d = { ...specDefault(), ...sp.data };
+  const sp = await API.getSpec(id), d = specData(sp.data);
   const urls = await API.photoUrls((sp.images || []).map(i => i.path));
-  const wt = specWidthTol(d.width), er = extRange(d.extension) || {}, m = d.modulus;
-  const iso = /iso/i.test(m.method), single = m.points.length === 1;
-  const modTitle = iso && single ? `MODULUS (@${esc(m.points[0].at)}% EXTENSION) [${esc(m.method.replace(/\s+/g, ''))}]` : `MODULUS ${esc(m.method)}`;
+  const wt = specWidthTol(d.width), st = d.stretch;
+  const modL = st.lines.filter(l => /modulus/i.test(l.name)), extL = st.lines.find(l => /extension|stretch/i.test(l.name)), other = st.lines.filter(l => !modL.includes(l) && l !== extL);
+  const pctOf = l => (/(\d+(?:\.\d+)?)\s*%/.exec(l.name) || [])[1];
+  const iso = /iso/i.test(st.method), single = modL.length === 1;
+  const modTitle = iso && single ? `MODULUS (@${esc(pctOf(modL[0]) || '')}% EXTENSION) [${esc(st.method.replace(/\s+/g, ''))}]` : `MODULUS [${esc(st.method)}]`;
   const lines = t => String(t || '').split('\n').filter(Boolean).map(esc).join('<br>');
   const box = (title, body) => `<td><h4>${title}</h4><div class="spv">${body || '&nbsp;'}</div></td>`;
-  const mtab = `<table class="spt"><tr><th>Unit</th>${m.points.map(p => `<th>${single ? esc(m.unit) : esc(p.at) + '% ' + esc(m.unit)}</th>`).join('')}</tr>
-    ${[['Minimum', 'min'], ['Nominal', 'nom'], ['Maximum', 'max']].map(([l, k]) => `<tr><td>${l}</td>${m.points.map(p => { const r = modRange(m, p.nominal) || {}; return `<td>${k === 'nom' ? esc(p.nominal ?? '') : r[k] ?? ''}</td>`; }).join('')}</tr>`).join('')}</table>`;
-  const etab = `<table class="spt"><tr><th>Unit</th><th>%</th></tr><tr><td>Minimum</td><td>${er.min ?? ''}</td></tr><tr><td>Nominal</td><td>${esc(d.extension.nominal ?? '')}</td></tr><tr><td>Maximum</td><td>${er.max ?? ''}</td></tr></table>`;
-  page(`<div class="noprint row-between"><a class="link" href="#/specs">← Specifications</a><div class="fbtns">${can('specs') ? `<a class="btn" href="#/spec/${id}">Edit</a>` : ''}<button class="btn primary" id="sprt">Print / Save PDF</button></div></div>
+  const mtab = modL.length ? `<table class="spt"><tr><th>Unit</th>${modL.map(l => `<th>${single || !pctOf(l) ? esc(st.unit) : esc(pctOf(l)) + '% ' + esc(st.unit)}</th>`).join('')}</tr>
+    ${[['Minimum', 'min'], ['Nominal', 'nom'], ['Maximum', 'max']].map(([lb, k]) => `<tr><td>${lb}</td>${modL.map(l => { const r = lineRange(l) || {}; return `<td>${k === 'nom' ? esc(l.nominal ?? '') : r[k] ?? ''}</td>`; }).join('')}</tr>`).join('')}</table>` : '';
+  const er = extL ? lineRange(extL) || {} : {};
+  const etab = extL ? `<table class="spt"><tr><th>Unit</th><th>%</th></tr><tr><td>Minimum</td><td>${er.min ?? ''}</td></tr><tr><td>Nominal</td><td>${esc(extL.nominal ?? '')}</td></tr><tr><td>Maximum</td><td>${er.max ?? ''}</td></tr></table>` : '';
+  const otab = other.length ? `<table class="spc" style="margin-top:6px">${other.map(l => { const r = lineRange(l); return `<tr><td>${esc(l.name)}</td><td>${l.kind === 'min' ? 'Min ' + esc(l.min ?? '') + esc(l.unit === '%' ? '%' : ' ' + (l.unit || '')) : esc(l.nominal ?? '') + (r ? ` (${r.min} – ${r.max})` : '')}</td></tr>`; }).join('')}</table>` : '';
+  const fname = specFileName(sp, d);
+  page(`<div class="noprint row-between"><div><a class="link" href="#/specs">← Specifications</a><div class="muted small">PDF file name: <b>${esc(fname)}.pdf</b></div></div><div class="fbtns">${can('specs') ? `<a class="btn" href="#/spec/${id}">Edit</a>` : ''}<button class="btn primary" id="sprt">Print / Save PDF</button></div></div>
   ${sp.status !== 'Issued' ? '<div class="noprint alert">Draft – set the status to Issued when the specification is final.</div>' : ''}
   <article class="report specsheet">
     <div class="sphead"><img src="${esc(LOGO)}" alt="Naturub"><h1>${esc(CFG.COMPANY)}</h1><h2>SPECIFICATION SHEET</h2></div>
     <table class="spg">
       <tr>${box('REF. NO', esc(sp.ref_no))}${box('DESCRIPTION', esc(sp.description))}</tr>
       <tr>${box('WOVEN/KNITTED (GAUGE)', esc(d.construction) + (d.gauge ? ' (' + esc(d.gauge) + ')' : ''))}${box('TOTAL WIDTH', d.width.nominal ? `${esc(d.width.nominal)} mm &nbsp; ± ${wt === null ? '' : (+wt).toFixed(1)} mm` : '')}</tr>
-      <tr><td><h4>${modTitle}</h4><div class="spv left">${m.load ? `<div class="load">LOAD &nbsp; (${esc(m.load)} ${esc(m.unit)})</div>` : ''}${mtab}</div></td><td><h4>CONSTANT RATE OF EXTENSION [${esc(d.extension.method)}]</h4><div class="spv">${etab}</div></td></tr>
+      <tr><td><h4>${modTitle}</h4><div class="spv left">${st.load ? `<div class="load">LOAD &nbsp; (${esc(st.load)} ${esc(st.unit)})</div>` : ''}${mtab}</div></td><td><h4>CONSTANT RATE OF EXTENSION [${esc(st.method)}]</h4><div class="spv">${etab}${otab}</div></td></tr>
       <tr>${box('COMPOSITION %', `<table class="spc">${(d.composition || []).map(c => `<tr><td>${esc(c.fiber)}</td><td>${esc(c.pct)}%</td></tr>`).join('')}</table>`)}${box('FINISHED ENDS PER 1cm [picks]', esc(d.picks))}</tr>
       <tr>${box('WEIGHT / 100 cm', d.weight.nominal ? `${esc(d.weight.nominal)} g &nbsp;&nbsp; ± ${esc(d.weight.tol)}%` : '')}${box('JOINTS', esc(d.joints))}</tr>
       <tr>${box('WARP YARN', lines(d.warp))}${box('WEFT YARN', lines(d.weft))}</tr>
@@ -2035,11 +2167,11 @@ async function viewSpecPrint(id) {
       ${d.logo.length ? `<tr><td colspan="2"><h4>Logo Dimensions</h4><table class="spc">${d.logo.map(l => `<tr><td><b>${esc(l.label)}</b></td><td>${esc(l.value)}</td></tr>`).join('')}</table></td></tr>` : ''}
       ${(sp.images || []).length ? `<tr><td colspan="2"><div class="spimgs">${sp.images.map(im => `<figure><img src="${esc(urls[im.path] || '')}" alt="">${im.caption ? `<figcaption>${esc(im.caption)}</figcaption>` : ''}</figure>`).join('')}</div></td></tr>` : ''}
       ${d.remarks ? `<tr><td colspan="2"><h4>Remarks</h4><div class="spv left">${lines(d.remarks)}</div></td></tr>` : ''}
-      <tr><td colspan="2" class="spdate"><b>Date Created : ${esc(fmtDate(d.date))}</b><br>‘’ This specification is considered valid for a period of two years”.${sp.buyer ? ` &nbsp;·&nbsp; Buyer: ${esc(sp.buyer)}` : ''}</td></tr>
+      <tr><td colspan="2" class="spdate"><b>Date Created : ${esc(fmtDate(d.date))}</b>${d.sampleReq ? ` &nbsp;·&nbsp; Sample request: ${esc(d.sampleReq)}` : ''}${sp.buyer ? ` &nbsp;·&nbsp; Buyer: ${esc(sp.buyer)}` : ''}<br>‘’ This specification is considered valid for a period of two years”.</td></tr>
     </table>
     <p class="spfoot">“ COLOUR FASTNESS PROPERTIES &nbsp;&nbsp; WILL BE MET AT THE BULK STAGE EXCEPT NEON COLORS ”<br>Capacity allocated based on the machine availability at the time of PO placement.</p>
   </article>`);
-  $('#sprt').onclick = () => { try { window.print(); } catch (e) { toast('Printing is not available here', true); } };
+  $('#sprt').onclick = () => printAs(fname);
 }
 
 /* ------------------------------ help ------------------------------- */
@@ -2070,9 +2202,11 @@ const HELP = [
     ['Daily, weekly or monthly summary', 'Menu → Reports → Daily / Weekly / Monthly, period, stage, buyer → Excel (7 sheets), CSV or Print', '#/reports', 'reports'],
   ] },
   { group: 'Specifications', items: [
-    ['See or print a specification', 'Menu → Specifications → Print (on a phone: More → Specifications)', '#/specs', ''],
+    ['See or print a specification', 'Menu → Specifications → Print. The PDF is named Reference no._Buyer_Sample request no.', '#/specs', ''],
     ['Create a specification', 'Specifications → + New specification → fill the sections → Save specification → Print / PDF', '#/spec/new', 'specs'],
     ['Copy a specification', 'Specifications → Copy → new reference no.', '#/specs', 'specs'],
+    ['Fill a specification from a test report', 'Specification → Fill from a lab test report → Choose a report (from the system) or Upload report PDF', '#/spec/new', 'specs'],
+    ['Stretch & recovery on a specification', 'Specification → Stretch & recovery → choose the test method (ASTM D4964, ISO 20932, LTD 06 or your own) → nominal values; min / max are calculated', '#/spec/new', 'specs'],
     ['Calculate fiber composition', 'Specification → Fiber composition calculator → yarn weights (covered yarns split by their reference %) → Use as composition', '#/specs', 'specs'],
     ['Add images to a specification', 'Specification → Images → + Add image (save the specification first)', '#/specs', 'specs'],
     ['Covered spandex / rubber references', 'Specifications → Covered yarn refs → + Add reference or edit %', '#/yarns', ''],
