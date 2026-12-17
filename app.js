@@ -20,12 +20,12 @@ const ROLE_LABEL = { technician: 'Technician', supervisor: 'Lab Supervisor', hea
 const RIGHTS = [
   ['receive', 'Receive samples'], ['enter', 'Enter results'], ['edit_req', 'Edit requirements & tests'],
   ['submit', 'Submit for approval'], ['approve', 'Approve / return reports'], ['reopen', 'Re-open approved reports'],
-  ['formats', 'Create & edit buyer formats'], ['reports', 'View summary reports'], ['users', 'Manage users & rights'],
+  ['formats', 'Create & edit buyer formats'], ['specs', 'Create & edit specifications'], ['reports', 'View summary reports'], ['users', 'Manage users & rights'],
 ];
 const ROLE_RIGHTS = {   // keep in step with role_default() in supabase/schema.sql
   technician: ['receive', 'enter', 'edit_req'],
-  supervisor: ['receive', 'enter', 'edit_req', 'submit', 'reports'],
-  head: ['receive', 'enter', 'edit_req', 'submit', 'approve', 'formats', 'reports'],
+  supervisor: ['receive', 'enter', 'edit_req', 'submit', 'reports', 'specs'],
+  head: ['receive', 'enter', 'edit_req', 'submit', 'approve', 'formats', 'reports', 'specs'],
   admin: RIGHTS.map(r => r[0]),
 };
 const KINDS = {
@@ -35,7 +35,7 @@ const KINDS = {
   text: 'Text only (PASS when it matches)', data: 'Report data only',
 };
 
-const S = { user: null, profile: null, people: {}, unsub: null, formats: {}, methods: {} };
+const S = { user: null, profile: null, people: {}, unsub: null, formats: {}, methods: {}, yarnRefs: [] };
 
 /* ---------------------------- utilities ---------------------------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -327,6 +327,13 @@ function supaApi() {
     async saveFormat(f) { return one(await sb.from('buyer_formats').upsert(f).select().single()); },
     async deleteFormat(code) { one(await sb.from('buyer_formats').delete().eq('code', code)); },
     async methods() { return one(await sb.from('test_methods').select('*')); },
+    async yarnRefs() { return one(await sb.from('yarn_refs').select('*').order('code')); },
+    async saveYarnRef(r) { return one(await sb.from('yarn_refs').upsert(r).select().single()); },
+    async deleteYarnRef(id) { one(await sb.from('yarn_refs').delete().eq('id', id)); },
+    async specs() { return one(await sb.from('specifications').select('id,ref_no,description,buyer,status,data,created_at,created_by,updated_at').order('updated_at', { ascending: false })); },
+    async getSpec(id) { return one(await sb.from('specifications').select('*').eq('id', id).single()); },
+    async saveSpec(o) { return one(await sb.from('specifications').upsert({ ...o, updated_at: new Date().toISOString() }).select().single()); },
+    async deleteSpec(id) { one(await sb.from('specifications').delete().eq('id', id)); },
     async saveMethod(m) { return one(await sb.from('test_methods').upsert(m).select().single()); },
     async deleteMethod(code) { one(await sb.from('test_methods').delete().eq('code', code)); },
     async listSamples(since) {
@@ -377,6 +384,14 @@ function demoApi() {
     async saveFormat(f) { load().formats[f.code] = Object.assign({ updated_at: new Date().toISOString() }, f); save(); return f; },
     async deleteFormat(code) { delete load().formats[code]; save(); },
     async methods() { return clone(Object.values(load().methods || {})); },
+    async yarnRefs() { const d = load(); if (!d.yarns) { d.yarns = window.LAB.YARN_SEED.map(y => ({ id: uid(), active: true, ...y })); save(); } return clone(d.yarns); },
+    async saveYarnRef(r) { const d = load(); d.yarns = d.yarns || []; if (!r.id) r = { id: uid(), active: true, ...r }; const i = d.yarns.findIndex(x => x.id === r.id); if (i > -1) d.yarns[i] = { ...d.yarns[i], ...r }; else d.yarns.push(r); save(); return clone(r); },
+    async deleteYarnRef(id) { const d = load(); d.yarns = (d.yarns || []).filter(x => x.id !== id); save(); },
+    async specs() { const d = load(); if (!d.specs) { d.specs = seedSpecs(d); save(); } return clone(d.specs).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at))); },
+    async getSpec(id) { const s = (load().specs || []).find(x => x.id === id); if (!s) throw new Error('Not found'); return clone(s); },
+    async saveSpec(o) { const d = load(); d.specs = d.specs || []; const now = new Date().toISOString(); let s = o.id && d.specs.find(x => x.id === o.id);
+      if (s) Object.assign(s, o, { updated_at: now }); else { s = { id: uid(), created_at: now, created_by: me?.id, ...o, updated_at: now }; d.specs.push(s); } save(); return clone(s); },
+    async deleteSpec(id) { const d = load(); d.specs = (d.specs || []).filter(x => x.id !== id); save(); },
     async saveMethod(m) { (load().methods = load().methods || {})[m.code] = Object.assign({ updated_at: new Date().toISOString() }, m); save(); return m; },
     async deleteMethod(code) { delete load().methods[code]; save(); },
     async listSamples(since) { return clone(load().samples).filter(s => !since || s.received_at >= since).sort((a, b) => b.received_at.localeCompare(a.received_at)); },
@@ -482,6 +497,31 @@ function seedDemo(d) {
     d.events.push({ sample_id: s.id, action: 'Received', note: STAGES[stage].label, user_id: s.received_by, created_at: s.received_at });
   }
 }
+function seedSpecs(d) {
+  if (!d.yarns) d.yarns = window.LAB.YARN_SEED.map(y => ({ id: uid(), active: true, ...y }));
+  const cs = d.yarns.find(y => y.code === 'ECN001661'), now = new Date().toISOString();
+  const base = specDefault();
+  return [
+    { id: uid(), ref_no: 'EKD001261', description: '6mm Knitted Elastic', buyer: 'Polo', status: 'Issued', created_at: now, updated_at: now, images: [],
+      data: { ...base, construction: 'Knitted', width: { nominal: 6, tol: null, auto: true }, weight: { nominal: 1.587, tol: 5 }, picks: '32',
+        modulus: { method: 'ASTM D 4964', load: '3.3', unit: 'lbf', tol: 25, points: [{ at: 30, nominal: 0.202 }, { at: 50, nominal: 0.322 }, { at: 70, nominal: 0.447 }] },
+        extension: { method: 'ASTM D 4964', nominal: 176.5, tol: 10, tolType: '%' },
+        yarns: [{ role: 'Warp', desc: '70D Stretch Nylon Raw White', material: 'Nylon', weight: 0.48 }, { role: 'Weft', desc: '70D 2 Ply Stretch Nylon Raw White', material: 'Nylon', weight: 0.679 }, { role: 'Elastane', desc: '840D Spandex', material: 'Spandex', weight: 0.428 }],
+        composition: [{ fiber: 'Nylon', pct: 73 }, { fiber: 'Spandex', pct: 27 }],
+        warp: '70D Stretch Nylon Raw White', weft: '70D 2 Ply Stretch Nylon Raw White', elastane: '840D Spandex', joints: 'Lay Form : 3 joints for 100 Mtr',
+        fastness: 'ISO Standard', shrinkMethod: 'AATCC 135', shrinkage: '-5.0%', finishing: 'None', date: '2026-11-10' } },
+    { id: uid(), ref_no: 'EJG002843', description: '30mm Jacquard Elastic', buyer: '', status: 'Issued', created_at: now, updated_at: now, images: [],
+      data: { ...base, construction: 'Jacquard', width: { nominal: 30, tol: null, auto: true }, weight: { nominal: 19.044, tol: 5 }, picks: '68',
+        modulus: { method: 'ISO 20932-3', load: '5.35', unit: 'kgf', tol: 25, points: [{ at: 40, nominal: 0.527 }] },
+        extension: { method: 'ISO 20932-3', nominal: 126.33, tol: 20, tolType: 'abs' },
+        yarns: [{ role: 'Warp', desc: '70D 2 Ply High Bulk Polyester Navy', material: 'Polyester', weight: 6 }, { role: 'Warp', desc: '70D 2 Ply High Bulk Polyester Grey', material: 'Polyester', weight: 6 },
+          { role: 'Weft', desc: '75D AI Polyester Blue', material: 'Polyester', weight: 3.536 }, { role: 'Elastane', desc: '560D Covered Spandex', material: cs ? 'ref:' + cs.id : 'Spandex', weight: 3.508 }],
+        composition: [{ fiber: 'Polyester', pct: 93 }, { fiber: 'Spandex', pct: 7 }],
+        warp: '70D 2 Ply High Bulk Polyester Navy\n70D 2 Ply High Bulk Polyester Grey', weft: '75D AI Polyester Blue', elastane: '560D Covered Spandex', joints: 'Festone 5%',
+        fastness: 'ISO Standards', shrinkMethod: 'ISO 6330-5N', shrinkage: 'Max 5.0%', finishing: 'Jacquard > Water Finish',
+        logo: [{ label: 'Logo Repeat Length', value: '115mm ± 10%' }, { label: 'Logo Length', value: '60mm ± 10%' }], date: '2026-12-06' } },
+  ];
+}
 function summaryOf(sections, R) {
   const rows = sections.flatMap(sec => sec.tests.map(t => ({ t, label: sec.title + (sec.tests.length > 1 || t.name !== sec.title ? ' – ' + t.name : '') })));
   const v = rows.map(x => finalVerdict(R[x.t.id]));
@@ -516,6 +556,10 @@ const routes = [
   [/^#\/users$/, viewUsers],
   [/^#\/account$/, viewAccount],
   [/^#\/help$/, viewHelp],
+  [/^#\/specs$/, viewSpecs],
+  [/^#\/spec\/([\w-]+)$/, viewSpecEdit],
+  [/^#\/specp\/([\w-]+)$/, viewSpecPrint],
+  [/^#\/yarns$/, viewYarns],
 ];
 async function router() {
   if (S.unsub) { S.unsub(); S.unsub = null; }
@@ -523,12 +567,12 @@ async function router() {
   const h = location.hash || '#/';
   for (const [re, fn] of routes) {
     const m = h.match(re);
-    if (m) { window.scrollTo(0, 0); setNav(h); try { await fn(...m.slice(1)); } catch (e) { console.error(e); page(`<div class="card bad">${esc(errMsg(e))}</div>`); } return; }
+    if (m) { window.scrollTo(0, 0); setNav(h); const ap = $('#app'); if (ap) ap.oninput = ap.onchange = ap.onclick = null; try { await fn(...m.slice(1)); } catch (e) { console.error(e); page(`<div class="card bad">${esc(errMsg(e))}</div>`); } return; }
   }
   location.hash = '#/';
 }
 function setNav(h) {
-  const key = h.startsWith('#/s/') || h.startsWith('#/r/') ? '#/' : h.startsWith('#/format') ? '#/formats' : h.startsWith('#/method') ? '#/methods' : h;
+  const key = h.startsWith('#/s/') || h.startsWith('#/r/') ? '#/' : h.startsWith('#/format') ? '#/formats' : h.startsWith('#/method') ? '#/methods' : /^#\/(spec|yarns)/.test(h) ? '#/specs' : h;
   $$('.nav a').forEach(a => a.classList.toggle('on', a.getAttribute('href') === key));
 }
 
@@ -540,6 +584,7 @@ const ICON = {
   users: '<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M17 11a3 3 0 1 0 0-6M22 21a6 6 0 0 0-5-6"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
   help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"/>',
+  ruler: '<path d="M3 17 17 3l4 4L7 21z"/><path d="M7 13l2 2M10 10l2 2M13 7l2 2"/>',
   flask: '<path d="M9 3h6M10 3v6l-5.5 9.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3M7.5 15h9"/>',
 };
 const ic = n => `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true">${ICON[n]}</svg>`;
@@ -549,6 +594,7 @@ function shell() {
     ['#/', 'list', 'Samples', true, ''],
     ['#/new', 'plus', 'Receive sample', can('receive'), ''],
     ['#/reports', 'chart', 'Reports', can('reports'), ''],
+    ['#/specs', 'ruler', 'Specifications', true, 'wide-only'],
     ['#/formats', 'doc', 'Buyers', can('formats'), 'wide-only'],
     ['#/methods', 'flask', 'Test methods', can('formats'), 'wide-only'],
     ['#/users', 'users', 'Users & rights', can('users'), 'wide-only'],
@@ -574,7 +620,8 @@ function shell() {
   </div>
   <div id="toast" class="toast"></div>`;
 }
-const page = html => { const a = $('#app'); a.oninput = a.onchange = a.onclick = null; a.innerHTML = html; };
+// keep = true when an editor redraws itself: its handlers must stay attached
+const page = (html, keep) => { const a = $('#app'); if (!keep) a.oninput = a.onchange = a.onclick = null; a.innerHTML = html; };
 
 /* ------------------------------ login ------------------------------ */
 function viewLogin() {
@@ -682,7 +729,7 @@ async function viewDashboard() {
       <div class="tabs">${Object.entries(tabs).map(([k2, v]) => `<button data-tab="${k2}" class="${F.tab === k2 ? 'on' : ''}">${v}</button>`).join('')}</div>
       <div class="filters">
         <input id="fq" type="search" placeholder="Search report no, PO, reference, item, buyer…" value="${esc(F.q)}">
-        <button class="btn" id="csv">Export CSV</button>
+        <div class="fbtns"><button class="btn" id="csv">CSV</button><button class="btn" id="xls">${ic('doc')} Excel</button></div>
       </div>
     </div>
     <div class="row-between"><span class="muted small" id="cnt"></span>${F.stage ? '<button class="link" id="clrst">Show all stages</button>' : ''}</div>
@@ -692,6 +739,7 @@ async function viewDashboard() {
   $('#clrst') && ($('#clrst').onclick = () => { F.stage = ''; viewDashboard(); });
   $('#fq').oninput = e => { F.q = e.target.value; draw(); };
   $('#csv').onclick = () => downloadCsv(`lab-samples-${new Date().toISOString().slice(0, 10)}.csv`, sampleCsvRows(list));
+  $('#xls').onclick = () => downloadXlsx(`lab-samples-${new Date().toISOString().slice(0, 10)}.xlsx`, [{ name: 'Samples', rows: sampleXlRows(list) }]);
   draw();
   S.unsub = API.subscribe(() => { if ((location.hash || '#/') === '#/') viewDashboard(); });
 }
@@ -1257,7 +1305,7 @@ async function viewReports() {
     <tbody>${rows.map(([k, g]) => `<tr><td>${esc(k)}</td><td>${g.rec}</td><td>${g.appr}</td><td class="g">${g.pass}</td><td class="r">${g.fail}</td><td>${g.data}</td><td><div class="minibar"><i style="width:${g.pass + g.fail ? 100 * g.pass / (g.pass + g.fail) : 0}%"></i></div>${pr(g.pass, g.fail)}</td><td>${fmtTat(g.appr ? g.tat / g.appr : null)}</td></tr>`).join('') || '<tr><td colspan="8" class="muted">No data</td></tr>'}</tbody></table></div></section>`;
 
   page(`
-  <div class="row-between"><h1>Summary reports</h1><div class="noprint"><button class="btn" id="rcsv">Export CSV</button> <button class="btn" id="rprint">Print</button></div></div>
+  <div class="row-between"><h1>Summary reports</h1><div class="noprint fbtns"><button class="btn" id="rcsv">CSV</button><button class="btn" id="rxls">${ic('doc')} Excel</button><button class="btn" id="rprint">Print</button></div></div>
   <div class="card rfilters noprint">
     <div class="tabs">${[['day', 'Daily'], ['week', 'Weekly'], ['month', 'Monthly']].map(([k, v]) => `<button data-g="${k}" class="${RP.group === k ? 'on' : ''}">${v}</button>`).join('')}</div>
     <div class="grid4">
@@ -1296,6 +1344,20 @@ async function viewReports() {
   $('#rbu').onchange = e => { RP.buyer = e.target.value; re(); };
   $('#rfrom') && ($('#rfrom').onchange = e => { RP.from = e.target.value; re(); });
   $('#rto') && ($('#rto').onchange = e => { RP.to = e.target.value; re(); });
+  $('#rxls').onclick = () => {
+    const g = rows => rows.map(([k, x]) => [k, x.rec, x.appr, x.pass, x.fail, x.data, x.pass + x.fail ? Math.round(100 * x.pass / (x.pass + x.fail)) / 100 : '', x.appr ? Math.round(10 * x.tat / x.appr) / 10 : '']);
+    const gh = n => [n, 'Received', 'Approved', 'Pass', 'Fail', 'Data', 'Pass rate', 'Avg turnaround (h)'];
+    downloadXlsx(`lab-summary-${RP.group}-${new Date().toISOString().slice(0, 10)}.xlsx`, [
+      { name: 'Summary', rows: [['Naturub Lab – summary report'], ['Period', `${fmtDate(from)} – ${fmtDate(new Date(Math.min(to - 864e5, Date.now())))}`], ['Grouped', RP.group], ['Stage', RP.stage ? STAGES[RP.stage].label : 'All'], ['Buyer', RP.buyer || 'All'], [],
+        ['Samples received', list.length], ['Reports approved', appr.length], ['Still in progress', pending], ['Pass rate', rate === null ? '' : rate / 100], ['Failed reports', fail], ['Avg turnaround (h)', tat === null ? '' : Math.round(tat * 10) / 10]] },
+      { name: { day: 'Daily', week: 'Weekly', month: 'Monthly' }[RP.group], rows: [['Period', 'Received', 'Approved', 'Pass', 'Fail', 'Data'], ...pk.map(([k, p]) => [labelOf(k), p.rec, p.appr, p.pass, p.fail, p.data])] },
+      { name: 'By stage', rows: [gh('Stage'), ...g(group(s => STAGES[s.stage]?.label))] },
+      { name: 'By buyer', rows: [gh('Buyer'), ...g(group(s => s.buyer_name))] },
+      { name: 'Failed tests', rows: [['Test', 'Times failed'], ...topFails] },
+      { name: 'By person', rows: [['Name', 'Submitted', 'Approved'], ...Object.entries(people).map(([id, p]) => [who(id) || id, p.sub, p.appr])] },
+      { name: 'Samples', rows: sampleXlRows(list) },
+    ]);
+  };
   $('#rprint').onclick = () => { try { window.print(); } catch (e) { toast('Printing is not available here', true); } };
   $('#rcsv').onclick = () => downloadCsv(`lab-summary-${RP.group}-${new Date().toISOString().slice(0, 10)}.csv`,
     [['Period', 'Received', 'Approved', 'Pass', 'Fail', 'Data'], ...pk.map(([k, p]) => [labelOf(k), p.rec, p.appr, p.pass, p.fail, p.data]), [], ['Samples'], ...sampleCsvRows(list)]);
@@ -1423,7 +1485,7 @@ async function viewFormatEdit(code) {
     </section>
     <div class="row-between"><h2>Test methods for this buyer (${f.sections.length})</h2><button class="btn" id="addm">+ Add test methods</button></div>
     ${f.sections.map((sec, si) => secEditorHtml(sec, si, f.gradeDecimal, f.sections.length)).join('') || '<div class="card empty">No test methods yet – press “+ Add test methods”.</div>'}
-    <button class="btn wide" id="addm2">+ Add test methods</button>`);
+    <button class="btn wide" id="addm2">+ Add test methods</button>`, true);
     window.scrollTo(0, y);
   };
   const app = $('#app');
@@ -1437,7 +1499,7 @@ async function viewFormatEdit(code) {
   app.onchange = async e => {
     const el = e.target, val = el.type === 'checkbox' ? el.checked : el.value;
     if (el.dataset.ff) { f[el.dataset.ff] = el.dataset.ff === 'gradeDecimal' ? !!val : val; if (el.dataset.ff === 'label') $('h1').textContent = val; return; }
-    await secEditorChange(e, f.sections, draw);
+    await secEditorChange(e, f.sections, () => afterPointer(draw));
   };
   app.onclick = async e => {
     const b = e.target.closest('button'); if (!b) return;
@@ -1534,12 +1596,12 @@ async function viewMethodEdit(code) {
     <section class="card"><label class="chk inline"><input type="checkbox" id="mact" ${m.active !== false ? 'checked' : ''}> Show this method in the selection lists</label>
       <p class="muted small">Buyers that already use this method keep their own copy and requirements. To update a buyer, open it under Buyers, remove the method and add it again.</p>
       ${m.custom && m.builtin ? '<button class="link bad" id="mreset">Reset to the built-in version</button>' : ''}
-      ${m.custom && !m.builtin ? '<button class="link bad" id="mdel">Delete this test method</button>' : ''}</section>`);
+      ${m.custom && !m.builtin ? '<button class="link bad" id="mdel">Delete this test method</button>' : ''}</section>`, true);
     window.scrollTo(0, y);
   };
   draw();
   const app = $('#app');
-  app.onchange = async e => { if (e.target.id === 'mact') { m.active = e.target.checked; return; } await secEditorChange(e, secs, draw); };
+  app.onchange = async e => { if (e.target.id === 'mact') { m.active = e.target.checked; return; } await secEditorChange(e, secs, () => afterPointer(draw)); };
   app.onclick = async e => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.id === 'mcancel') { location.hash = '#/methods'; return; }
@@ -1599,6 +1661,387 @@ async function viewUsers() {
   });
 }
 
+/* run fn after a press ends, so redrawing never swallows a button click */
+let ptrDown = false;
+document.addEventListener('pointerdown', () => { ptrDown = true; }, true);
+document.addEventListener('pointerup', () => setTimeout(() => { ptrDown = false; }, 0), true);
+function afterPointer(fn) {
+  if (!ptrDown) return fn();
+  const h = () => { document.removeEventListener('pointerup', h, true); setTimeout(fn, 60); };
+  document.addEventListener('pointerup', h, true);
+}
+
+/* ------------------------------ excel ------------------------------- */
+async function loadXlsx() {
+  if (window.XLSX) return window.XLSX;
+  // the app's own copy first (vendor/), the public CDN as a fallback
+  const tryLoad = src => new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+  for (const src of (window.__INLINE__ ? [] : ['vendor/xlsx.full.min.js']).concat('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js')) {
+    try { await tryLoad(src); if (window.XLSX) return window.XLSX; } catch (e) { /* try next */ }
+  }
+  throw new Error('Could not load the Excel tool – check the internet connection');
+}
+/* sheets: [{ name, rows: [[header…], [values…]…] }] → one .xlsx file */
+async function downloadXlsx(file, sheets) {
+  try {
+    toast('Preparing Excel file…');
+    const X = await loadXlsx(), wb = X.utils.book_new();
+    sheets.forEach(({ name, rows }) => {
+      const ws = X.utils.aoa_to_sheet(rows.length ? rows : [['No data']]);
+      ws['!cols'] = (rows[0] || ['']).map((_, i) => ({ wch: Math.min(50, Math.max(8, ...rows.map(r => String(r[i] ?? '').length + 1))) }));
+      if (rows.length > 1) ws['!autofilter'] = { ref: X.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: rows.length - 1, c: rows[0].length - 1 } }) };
+      X.utils.book_append_sheet(wb, ws, name.replace(/[\\/?*[\]:]/g, ' ').slice(0, 31));
+    });
+    X.writeFile(wb, file);
+  } catch (e) { toast(errMsg(e), true); }
+}
+const xlDate = d => (d ? new Date(d).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
+function sampleXlRows(list) {
+  return [['Report no.', 'Stage', 'Sample / Production', 'Buyer', 'Customer', 'Job / PO', 'Reference', 'Machine no.', 'Item', 'Color', 'Priority', 'Due date', 'Status', 'Overall result', 'Tests', 'Pass', 'Fail', 'Data', 'Failed tests', 'Received', 'Received by', 'Submitted', 'Tested by', 'Approved', 'Approved by'],
+    ...list.map(s => [s.report_no, STAGES[s.stage]?.label, s.sample_type, s.buyer_name, s.customer_name, s.job_po, s.reference_no, s.machine_no, s.item_description, s.color, s.priority, s.due_date || '',
+      STATUS[s.status]?.label, s.overall || '', s.summary?.total ?? '', s.summary?.pass ?? '', s.summary?.fail ?? '', s.summary?.data ?? '', (s.summary?.fails || []).join('; '),
+      xlDate(s.received_at), who(s.received_by), xlDate(s.tested_at), who(s.tested_by), xlDate(s.approved_at), who(s.approved_by)])];
+}
+
+/* ------------------------ covered yarn references -------------------- */
+async function loadYarns() { S.yarnRefs = (await API.yarnRefs().catch(() => [])).sort((a, b) => String(a.code).localeCompare(String(b.code))); }
+const yarnLabel = r => `${r.code}${r.description ? ' (' + r.description + ')' : ''} – ${r.fiber} ${+r.fiber_pct}% / ${r.elastane} ${+r.elastane_pct}%`;
+
+async function viewYarns() {
+  await loadYarns();
+  const edit = can('specs'), FIB = window.LAB.FIBERS;
+  const dup = {}; S.yarnRefs.forEach(r => (dup[r.code] = (dup[r.code] || 0) + 1));
+  const fiberSel = (val, attrs) => `<input ${attrs} list="fibers" value="${esc(val ?? '')}">`;
+  page(`<div class="row-between"><div><a class="link" href="#/specs">← Specifications</a><h1>Covered yarn references</h1></div>
+    <div class="fbtns"><button class="btn" id="yxl">${ic('doc')} Excel</button>${edit ? '<button class="btn primary" id="yadd">+ Add reference</button>' : ''}</div></div>
+  <p class="muted">Covered spandex and covered rubber yarns with their fiber split. The composition calculator on a specification uses these %. ${edit ? 'Changes save as you type.' : ''}</p>
+  <datalist id="fibers">${FIB.map(f => `<option value="${esc(f)}">`).join('')}</datalist>
+  <input id="yq" type="search" placeholder="Search code, fiber, description…" class="hsearch">
+  <div class="card scroll"><table class="dtable ytable"><thead><tr><th>Code</th><th>Description</th><th>Covering fiber</th><th>%</th><th>Core (elastane)</th><th>%</th><th>Covering yarn</th><th>Core yarn</th><th>Notes</th><th>Check</th>${edit ? '<th></th>' : ''}</tr></thead>
+  <tbody>${S.yarnRefs.map(r => { const sum = (+r.fiber_pct || 0) + (+r.elastane_pct || 0), d = edit ? '' : 'disabled', a = k => `data-y="${r.id}" data-k="${k}" ${d}`;
+    return `<tr data-q="${esc([r.code, r.description, r.fiber, r.elastane, r.fiber_desc, r.notes].join(' ').toLowerCase())}">
+      <td><input ${a('code')} value="${esc(r.code)}" class="w8"></td><td><input ${a('description')} value="${esc(r.description || '')}"></td>
+      <td>${fiberSel(r.fiber, a('fiber'))}</td><td><input ${a('fiber_pct')} inputmode="decimal" value="${esc(r.fiber_pct)}" class="w4"></td>
+      <td>${fiberSel(r.elastane, a('elastane'))}</td><td><input ${a('elastane_pct')} inputmode="decimal" value="${esc(r.elastane_pct)}" class="w4"></td>
+      <td><input ${a('fiber_desc')} value="${esc(r.fiber_desc || '')}"></td><td><input ${a('elastane_desc')} value="${esc(r.elastane_desc || '')}"></td>
+      <td><input ${a('notes')} value="${esc(r.notes || '')}"></td>
+      <td>${Math.abs(sum - 100) > 0.01 ? `<span class="v v-FAIL">sum ${sum}%</span>` : dup[r.code] > 1 ? '<span class="v v-DATA">code twice</span>' : '<span class="v v-PASS">OK</span>'}</td>
+      ${edit ? `<td><button class="link bad" data-ydel="${r.id}">Delete</button></td>` : ''}</tr>`; }).join('')}</tbody></table></div>`);
+  $('#yq').oninput = e => { const q = e.target.value.trim().toLowerCase(); $$('.ytable tbody tr').forEach(tr => (tr.hidden = q && !tr.dataset.q.includes(q))); };
+  $('#yxl').onclick = () => downloadXlsx(`covered-yarn-references-${new Date().toISOString().slice(0, 10)}.xlsx`, [{ name: 'Covered yarns',
+    rows: [['Code', 'Description', 'Covering fiber', 'Fiber %', 'Core (elastane)', 'Elastane %', 'Covering yarn', 'Core yarn', 'Notes'], ...S.yarnRefs.map(r => [r.code, r.description, r.fiber, +r.fiber_pct, r.elastane, +r.elastane_pct, r.fiber_desc, r.elastane_desc, r.notes])] }]);
+  if (!edit) return;
+  $('#yadd').onclick = async () => {
+    try { await API.saveYarnRef({ code: 'ECN', description: '', fiber: 'Polyester', fiber_pct: 60, elastane: 'Spandex', elastane_pct: 40 }); await viewYarns(); const i = $$('.ytable [data-k=code]').find(x => x.value === 'ECN'); i?.focus(); i?.select(); }
+    catch (er) { toast(errMsg(er), true); }
+  };
+  $('#app').onchange = async e => {
+    const el = e.target; if (!el.dataset.y) return;
+    const r = S.yarnRefs.find(x => x.id === el.dataset.y), k = el.dataset.k;
+    r[k] = /_pct$/.test(k) ? num(el.value) : el.value;
+    if (k === 'fiber_pct' && num(el.value) !== null && num(el.value) <= 100) { r.elastane_pct = r3(100 - num(el.value)); const o = $(`[data-y="${r.id}"][data-k=elastane_pct]`); if (o) o.value = r.elastane_pct; }
+    try { const { updated_at, updated_by, ...row } = r; await API.saveYarnRef(row); toast('Saved'); } catch (er) { toast(errMsg(er), true); }
+  };
+  $('#app').onclick = async e => {
+    const b = e.target.closest('[data-ydel]'); if (!b) return;
+    const r = S.yarnRefs.find(x => x.id === b.dataset.ydel);
+    if (!await ask(`Delete ${r.code}? Specifications that already used it keep their composition.`)) return;
+    try { await API.deleteYarnRef(r.id); viewYarns(); } catch (er) { toast(errMsg(er), true); }
+  };
+}
+
+/* ---------------------------- specifications -------------------------- */
+const SPEC_METHODS = {
+  'ASTM D 4964': { unit: 'lbf', points: [30, 50, 70], extTol: 10, extType: '%' },
+  'ISO 20932-3': { unit: 'kgf', points: [40], extTol: 20, extType: 'abs' },
+};
+function specDefault() {
+  return {
+    construction: 'Knitted', gauge: '',
+    width: { nominal: null, tol: null, auto: true },
+    weight: { nominal: null, tol: 5 }, picks: '',
+    modulus: { method: 'ASTM D 4964', load: '', unit: 'lbf', tol: 25, points: [30, 50, 70].map(at => ({ at, nominal: null })) },
+    extension: { method: 'ASTM D 4964', nominal: null, tol: 10, tolType: '%' },
+    composition: [], yarns: [{ role: 'Warp', desc: '', material: 'Nylon', weight: null }, { role: 'Weft', desc: '', material: 'Nylon', weight: null }, { role: 'Elastane', desc: '', material: 'Spandex', weight: null }],
+    warp: '', weft: '', elastane: '', joints: '', fastness: 'ISO Standard',
+    shrinkMethod: 'AATCC 135', shrinkage: '', finishing: 'None', logo: [], remarks: '',
+    date: new Date().toISOString().slice(0, 10), decimals: 0,
+  };
+}
+const rN = (n, d) => (n === null || n === undefined || isNaN(n) ? null : Math.round(n * 10 ** d) / 10 ** d);
+const specWidthTol = w => (w.auto ? (num(w.nominal) === null ? null : widthTol(num(w.nominal))) : num(w.tol));
+const modRange = (m, n) => (num(n) === null ? null : { min: rN(num(n) * (1 - num(m.tol) / 100), 3), max: rN(num(n) * (1 + num(m.tol) / 100), 3) });
+function extRange(x) {
+  const n = num(x.nominal), t = num(x.tol); if (n === null || t === null) return null;
+  return x.tolType === '%' ? { min: rN(n * (1 - t / 100), 2), max: rN(n * (1 + t / 100), 2) } : { min: rN(n - t, 2), max: rN(n + t, 2) };
+}
+/* composition from yarn weights; covered yarns are split with their reference % */
+function calcComposition(yarns, decimals = 0) {
+  const tot = {}; let sum = 0, missing = [];
+  const add = (f, w) => { const k = String(f || 'Other').trim() || 'Other'; tot[k] = (tot[k] || 0) + w; };
+  yarns.forEach(y => {
+    const w = num(y.weight); if (!w) return; sum += w;
+    if (String(y.material || '').startsWith('ref:')) {
+      const r = S.yarnRefs.find(x => x.id === y.material.slice(4));
+      if (!r) { missing.push(y.desc || y.role); add('Other', w); return; }
+      const fs = (+r.fiber_pct || 0) + (+r.elastane_pct || 0) || 100;
+      add(r.fiber, w * (+r.fiber_pct || 0) / fs); add(r.elastane, w * (+r.elastane_pct || 0) / fs);
+    } else add(y.material, w);
+  });
+  if (!sum) return { lines: [], sum: 0, missing };
+  const raw = Object.entries(tot).map(([fiber, w]) => ({ fiber, exact: 100 * w / sum })).sort((a, b) => b.exact - a.exact);
+  // round so the % add up to exactly 100 (largest remainder)
+  const f = 10 ** decimals; let lines = raw.map(x => ({ fiber: x.fiber, pct: Math.floor(x.exact * f) / f, rem: x.exact * f - Math.floor(x.exact * f), exact: x.exact }));
+  let left = Math.round((100 - lines.reduce((a, x) => a + x.pct, 0)) * f);
+  [...lines].sort((a, b) => b.rem - a.rem).forEach(x => { if (left > 0) { x.pct = rN(x.pct + 1 / f, decimals); left--; } });
+  return { lines: lines.map(({ fiber, pct, exact }) => ({ fiber, pct, exact: rN(exact, 2) })), sum: rN(sum, 4), missing };
+}
+const compText = c => (c || []).map(x => `${x.fiber} ${x.pct}%`).join(' / ');
+
+async function viewSpecs() {
+  page('<div class="loading">Loading…</div>');
+  const list = await API.specs();
+  const edit = can('specs');
+  const draw = q => {
+    q = (q || '').trim().toLowerCase();
+    const rows = list.filter(s => !q || [s.ref_no, s.description, s.buyer, s.data?.construction, compText(s.data?.composition)].join(' ').toLowerCase().includes(q));
+    $('#slist').innerHTML = rows.map(s => `<div class="card fcard">
+      <div class="row-between"><div><b class="rno">${esc(s.ref_no)}</b> <span class="badge ${s.status === 'Issued' ? 'st-approved' : 'st-received'}">${esc(s.status)}</span><div>${esc(s.description || '')}</div>
+        <div class="muted small">${esc(s.buyer || '')}${s.buyer ? ' · ' : ''}${esc(compText(s.data?.composition))} · created ${fmtDate(s.data?.date || s.created_at)}</div></div>
+      <div class="fbtns"><a class="btn small" href="#/spec/${s.id}">${edit ? 'Open' : 'View'}</a><a class="btn small" href="#/specp/${s.id}">Print</a>${edit ? `<button class="btn small" data-scopy="${s.id}">Copy</button>` : ''}</div></div></div>`).join('') || '<div class="empty">No specifications yet.</div>';
+    $('#scnt').textContent = rows.length + ' specification' + (rows.length === 1 ? '' : 's');
+    $$('[data-scopy]').forEach(b => b.onclick = async () => {
+      const src = await API.getSpec(b.dataset.scopy);
+      const ref = await ask('Reference number for the copy', true); if (!ref) return;
+      try { const n = await API.saveSpec({ ref_no: ref, description: src.description, buyer: src.buyer, status: 'Draft', data: { ...src.data, date: new Date().toISOString().slice(0, 10) }, images: [] }); location.hash = '#/spec/' + n.id; }
+      catch (er) { toast(errMsg(er), true); }
+    });
+  };
+  page(`<div class="row-between"><h1>Specifications</h1><div class="fbtns"><a class="btn" href="#/yarns">${ic('flask')} Covered yarn refs</a><button class="btn" id="sxl">${ic('doc')} Excel</button>${edit ? '<a class="btn primary" href="#/spec/new">+ New specification</a>' : ''}</div></div>
+    <p class="muted">Specification sheets for elastic items. Open one to edit it, or press Print for the PDF.</p>
+    <input id="sq" type="search" placeholder="Search reference no., description, buyer, fiber…" class="hsearch"><p class="muted small" id="scnt"></p>
+    <div id="slist" class="flist"></div>`);
+  $('#sq').oninput = e => draw(e.target.value);
+  $('#sxl').onclick = () => downloadXlsx(`specifications-${new Date().toISOString().slice(0, 10)}.xlsx`, [{ name: 'Specifications', rows: [
+    ['Reference no.', 'Description', 'Buyer', 'Status', 'Woven / Knitted', 'Gauge', 'Width (mm)', 'Width tol (mm)', 'Weight /100 cm (g)', 'Weight tol %', 'Picks /cm', 'Composition', 'Modulus method', 'Load', 'Modulus points (nominal)', 'Extension method', 'Extension nominal %', 'Extension min', 'Extension max', 'Warp yarn', 'Weft yarn', 'Elastane', 'Joints', 'Colour fastness', 'Shrinkage', 'Finishing route', 'Date created'],
+    ...list.map(s => { const d = { ...specDefault(), ...s.data }, er = extRange(d.extension) || {};
+      return [s.ref_no, s.description, s.buyer, s.status, d.construction, d.gauge, num(d.width.nominal), specWidthTol(d.width), num(d.weight.nominal), num(d.weight.tol), d.picks, compText(d.composition), d.modulus.method, d.modulus.load ? d.modulus.load + ' ' + d.modulus.unit : '',
+        d.modulus.points.map(p => `${p.at}%: ${p.nominal ?? ''}`).join('; '), d.extension.method, num(d.extension.nominal), er.min ?? '', er.max ?? '', d.warp, d.weft, d.elastane, d.joints, d.fastness, `${d.shrinkage} [${d.shrinkMethod}]`, d.finishing, d.date]; })] }]);
+  draw('');
+}
+
+async function viewSpecEdit(id) {
+  if (!can('specs')) { location.hash = id === 'new' ? '#/specs' : '#/specp/' + id; return; }
+  page('<div class="loading">Loading…</div>');
+  await loadYarns();
+  const isNew = id === 'new';
+  const sp = isNew ? { ref_no: '', description: '', buyer: '', status: 'Draft', data: specDefault(), images: [] } : await API.getSpec(id);
+  sp.data = { ...specDefault(), ...sp.data }; sp.images = sp.images || [];
+  const d = sp.data, FIB = window.LAB.FIBERS;
+  let dirty = false;
+  const matOpts = v => `<optgroup label="Fiber">${FIB.map(f => `<option value="${esc(f)}" ${v === f ? 'selected' : ''}>${esc(f)}</option>`).join('')}</optgroup>
+    <optgroup label="Covered yarn (split by reference %)">${S.yarnRefs.filter(r => r.active !== false).map(r => `<option value="ref:${r.id}" ${v === 'ref:' + r.id ? 'selected' : ''}>${esc(yarnLabel(r))}</option>`).join('')}</optgroup>`;
+  const draw = () => {
+    const y0 = window.scrollY, wt = specWidthTol(d.width), er = extRange(d.extension), calc = calcComposition(d.yarns, +d.decimals || 0);
+    const compSum = d.composition.reduce((a, x) => a + (num(x.pct) || 0), 0);
+    page(`<div class="row-between"><a class="link" href="#/specs">← Specifications</a><div class="fbtns">
+        ${isNew ? '' : `<a class="btn" href="#/specp/${sp.id}">${ic('doc')} Print / PDF</a>`}<button class="btn primary" id="ssave">Save specification</button></div></div>
+    <section class="card"><h1>${esc(sp.ref_no || 'New specification')}</h1>
+      <div class="grid4">
+        <label>Reference no. <em class="reqstar">*</em><input data-top="ref_no" value="${esc(sp.ref_no)}" placeholder="e.g. EKD001261"></label>
+        <label class="span2">Description <em class="reqstar">*</em><input data-top="description" value="${esc(sp.description || '')}" placeholder="e.g. 6mm Knitted Elastic"></label>
+        <label>Status<select data-top="status">${['Draft', 'Issued'].map(o => `<option ${sp.status === o ? 'selected' : ''}>${o}</option>`).join('')}</select></label>
+        <label>Buyer (optional)<input data-top="buyer" value="${esc(sp.buyer || '')}"></label>
+        <label>Woven / Knitted<input data-d="construction" list="constr" value="${esc(d.construction)}"></label>
+        <label>Gauge<input data-d="gauge" value="${esc(d.gauge)}"></label>
+        <label>Date created<input type="date" data-d="date" value="${esc(d.date)}"></label>
+      </div><datalist id="constr">${['Knitted', 'Woven', 'Jacquard', 'Crochet', 'Braided'].map(o => `<option value="${o}">`).join('')}</datalist>
+    </section>
+
+    <section class="card"><h2>Width, weight and picks</h2>
+      <div class="grid4">
+        <label>Total width (mm)<input data-p="width.nominal" inputmode="decimal" value="${esc(d.width.nominal ?? '')}"></label>
+        <label>± Tolerance (mm)<input data-p="width.tol" inputmode="decimal" value="${esc(d.width.auto ? (wt ?? '') : d.width.tol ?? '')}" ${d.width.auto ? 'disabled' : ''}></label>
+        <label class="chk inline"><input type="checkbox" data-p="width.auto" ${d.width.auto ? 'checked' : ''}> Width rule (&lt;10 mm ±0.5 · 10–49 ±1.0 · ≥50 ±2.0)</label>
+        <span></span>
+        <label>Weight per 100 cm (g)<input data-p="weight.nominal" inputmode="decimal" value="${esc(d.weight.nominal ?? '')}"></label>
+        <label>± Tolerance (%)<input data-p="weight.tol" inputmode="decimal" value="${esc(d.weight.tol ?? '')}"></label>
+        <label>Finished ends per 1 cm (picks)<input data-d="picks" value="${esc(d.picks)}"></label>
+        <label>Joints<input data-d="joints" value="${esc(d.joints)}" placeholder="e.g. Lay Form : 3 joints for 100 Mtr"></label>
+      </div>
+      <p class="calcline">Width <b>${esc(d.width.nominal ?? '—')} mm ± ${wt === null ? '—' : (+wt).toFixed(1)} mm</b> · Weight <b>${esc(d.weight.nominal ?? '—')} g ± ${esc(d.weight.tol ?? '—')}%</b>${num(d.weight.nominal) !== null && num(d.weight.tol) !== null ? ` (${rN(num(d.weight.nominal) * (1 - num(d.weight.tol) / 100), 3)} – ${rN(num(d.weight.nominal) * (1 + num(d.weight.tol) / 100), 3)} g)` : ''}</p>
+    </section>
+
+    <section class="card"><h2>Modulus and extension</h2>
+      <div class="grid4">
+        <label>Modulus method<input data-p="modulus.method" list="smeth" value="${esc(d.modulus.method)}"></label>
+        <label>Load<input data-p="modulus.load" inputmode="decimal" value="${esc(d.modulus.load)}"></label>
+        <label>Unit<input data-p="modulus.unit" list="sunit" value="${esc(d.modulus.unit)}"></label>
+        <label>Modulus ± tolerance (%)<input data-p="modulus.tol" inputmode="decimal" value="${esc(d.modulus.tol)}"></label>
+      </div>
+      <datalist id="smeth">${Object.keys(SPEC_METHODS).map(m => `<option value="${m}">`).join('')}</datalist><datalist id="sunit"><option value="lbf"><option value="kgf"><option value="N"></datalist>
+      <div class="scroll"><table class="dtable mtable"><thead><tr><th>At extension (%)</th><th>Nominal (${esc(d.modulus.unit)})</th><th>Minimum</th><th>Maximum</th><th></th></tr></thead><tbody>
+        ${d.modulus.points.map((p, i) => { const r = modRange(d.modulus, p.nominal) || {}; return `<tr><td><input data-mp="${i}" data-k="at" inputmode="decimal" value="${esc(p.at)}" class="w4"></td><td><input data-mp="${i}" data-k="nominal" inputmode="decimal" value="${esc(p.nominal ?? '')}" class="w6"></td><td>${r.min ?? '—'}</td><td>${r.max ?? '—'}</td><td><button class="link bad" data-mpdel="${i}">Remove</button></td></tr>`; }).join('')}
+      </tbody></table></div>
+      <button class="btn small" id="mpadd">+ Add modulus point</button>
+      <div class="grid4" style="margin-top:1rem">
+        <label>Extension method (CRE)<input data-p="extension.method" list="smeth" value="${esc(d.extension.method)}"></label>
+        <label>Nominal extension (%)<input data-p="extension.nominal" inputmode="decimal" value="${esc(d.extension.nominal ?? '')}"></label>
+        <label>± Tolerance<input data-p="extension.tol" inputmode="decimal" value="${esc(d.extension.tol ?? '')}"></label>
+        <label>Tolerance in<select data-p="extension.tolType"><option value="%" ${d.extension.tolType === '%' ? 'selected' : ''}>% of nominal</option><option value="abs" ${d.extension.tolType !== '%' ? 'selected' : ''}>% points (±)</option></select></label>
+      </div>
+      <p class="calcline">Extension: Minimum <b>${er?.min ?? '—'}</b> · Nominal <b>${esc(d.extension.nominal ?? '—')}</b> · Maximum <b>${er?.max ?? '—'}</b> %</p>
+    </section>
+
+    <section class="card"><h2>Yarns</h2>
+      <div class="grid3">
+        <label>Warp yarn (one per line)<textarea data-d="warp" rows="3">${esc(d.warp)}</textarea></label>
+        <label>Weft yarn (one per line)<textarea data-d="weft" rows="3">${esc(d.weft)}</textarea></label>
+        <label>Elastane<textarea data-d="elastane" rows="3">${esc(d.elastane)}</textarea></label>
+      </div>
+    </section>
+
+    <section class="card"><div class="row-between"><h2>Fiber composition calculator</h2><span class="muted small">Enter the weight of each yarn (g per 100 cm, or its share in %).</span></div>
+      <div class="scroll"><table class="dtable ctable"><thead><tr><th>Yarn</th><th>Description</th><th>Material / covered yarn ref</th><th>Weight</th><th>Gives</th><th></th></tr></thead><tbody>
+        ${d.yarns.map((y, i) => { const w = num(y.weight), r = String(y.material).startsWith('ref:') ? S.yarnRefs.find(x => x.id === y.material.slice(4)) : null;
+          const gives = !w ? '' : r ? `${esc(r.fiber)} ${rN(w * r.fiber_pct / 100, 4)} + ${esc(r.elastane)} ${rN(w * r.elastane_pct / 100, 4)}` : `${esc(y.material)} ${w}`;
+          return `<tr><td><input data-yr="${i}" data-k="role" list="roles" value="${esc(y.role)}" class="w6"></td><td><input data-yr="${i}" data-k="desc" value="${esc(y.desc)}" placeholder="e.g. 70D Stretch Nylon"></td>
+          <td><select data-yr="${i}" data-k="material">${matOpts(y.material)}</select></td><td><input data-yr="${i}" data-k="weight" inputmode="decimal" value="${esc(y.weight ?? '')}" class="w6"></td>
+          <td class="small">${gives}</td><td><button class="link bad" data-yrdel="${i}">Remove</button></td></tr>`; }).join('')}
+      </tbody></table></div>
+      <datalist id="roles"><option value="Warp"><option value="Weft"><option value="Elastane"><option value="Binder"><option value="Other"></datalist>
+      <div class="fbtns"><button class="btn small" id="yradd">+ Add yarn</button><a class="btn small" href="#/yarns">Covered yarn references</a>
+        <label class="chk inline" style="margin:0 0 0 .5rem">Decimals <select data-p="decimals" style="width:auto;min-height:34px">${[0, 1, 2].map(n => `<option ${+d.decimals === n ? 'selected' : ''}>${n}</option>`).join('')}</select></label></div>
+      <div class="calcbox">${calc.lines.length ? `<b>Calculated:</b> ${calc.lines.map(x => `${esc(x.fiber)} <b>${x.pct}%</b> <small class="muted">(${x.exact})</small>`).join(' · ')}
+        <span class="muted small">· total yarn weight ${calc.sum}${num(d.weight.nominal) && Math.abs(calc.sum - num(d.weight.nominal)) / num(d.weight.nominal) > 0.02 && calc.sum > 2 ? ` <span class="warn">(spec weight is ${esc(d.weight.nominal)} g)</span>` : ''}</span>
+        ${calc.missing.length ? `<div class="warn">Covered yarn reference not found for: ${esc(calc.missing.join(', '))}</div>` : ''}
+        <button class="btn small primary" id="usecalc">Use as composition</button>` : '<span class="muted">Enter yarn weights to calculate.</span>'}</div>
+      <h3 style="margin-top:1rem">Composition on the sheet</h3>
+      ${d.composition.map((c, i) => `<div class="condrow"><input data-cp="${i}" data-k="fiber" list="fibers" value="${esc(c.fiber)}"><input data-cp="${i}" data-k="pct" inputmode="decimal" value="${esc(c.pct)}" class="w4"><span>%</span><button class="link bad" data-cpdel="${i}">Remove</button></div>`).join('')}
+      <datalist id="fibers">${FIB.map(f => `<option value="${esc(f)}">`).join('')}</datalist>
+      <button class="btn small" id="cpadd">+ Add fiber</button> ${d.composition.length ? `<span class="${Math.abs(compSum - 100) > 0.01 ? 'warn' : 'muted'} small">Total ${rN(compSum, 2)}%</span>` : ''}
+    </section>
+
+    <section class="card"><h2>Other details</h2>
+      <div class="grid4">
+        <label>Colour fastness<input data-d="fastness" value="${esc(d.fastness)}"></label>
+        <label>Shrinkage method<input data-d="shrinkMethod" list="shm" value="${esc(d.shrinkMethod)}"></label>
+        <label>Shrinkage (@ 50 °C)<input data-d="shrinkage" value="${esc(d.shrinkage)}" placeholder="e.g. Max 5.0%"></label>
+        <label>Finishing route<input data-d="finishing" value="${esc(d.finishing)}"></label>
+      </div><datalist id="shm"><option value="AATCC 135"><option value="ISO 6330-5N"></datalist>
+      <h3 style="margin-top:1rem">Logo dimensions (optional)</h3>
+      ${d.logo.map((l, i) => `<div class="condrow"><input data-lg="${i}" data-k="label" value="${esc(l.label)}"><input data-lg="${i}" data-k="value" value="${esc(l.value)}"><button class="link bad" data-lgdel="${i}">Remove</button></div>`).join('')}
+      <button class="btn small" id="lgadd">+ Add logo dimension</button>
+      <label style="margin-top:1rem">Remarks<textarea data-d="remarks" rows="2">${esc(d.remarks)}</textarea></label>
+    </section>
+
+    <section class="card"><h2>Images (logo artwork, sample photo…)</h2>
+      ${isNew ? '<p class="muted">Save the specification first, then add images.</p>' : `<div class="photos" id="simgs"></div><label class="btn"><input type="file" accept="image/*" id="simg" hidden multiple> + Add image</label>`}
+    </section>
+    ${isNew ? '' : '<button class="link bad" id="sdel">Delete this specification</button>'}`, true);
+    window.scrollTo(0, y0);
+    if (!isNew) drawImgs();
+  };
+  const drawImgs = async () => {
+    const urls = await API.photoUrls(sp.images.map(i => i.path));
+    $('#simgs').innerHTML = sp.images.map((im, i) => `<figure><img src="${esc(urls[im.path] || '')}" alt=""><input data-im="${i}" value="${esc(im.caption || '')}" placeholder="Caption (optional)"><button class="link bad" data-imdel="${i}">Remove</button></figure>`).join('') || '<p class="muted">No images yet.</p>';
+  };
+  const setPath = (path, v) => { const k = path.split('.'); let o = d; while (k.length > 1) o = o[k.shift()]; o[k[0]] = v; };
+  const save = async () => {
+    if (!sp.ref_no.trim() || !(sp.description || '').trim()) { toast('Reference no. and Description are required', true); return false; }
+    try {
+      const out = await API.saveSpec({ ...(sp.id ? { id: sp.id } : {}), ref_no: sp.ref_no.trim(), description: sp.description, buyer: sp.buyer, status: sp.status, data: d, images: sp.images });
+      sp.id = out.id; dirty = false; return true;
+    } catch (er) { toast(errMsg(er), true); return false; }
+  };
+  draw();
+  const app = $('#app');
+  // text edits update data only; recalculating fields redraw on "change" (never on a button press)
+  const uploadImgs = async el => {
+    for (const file of el.files) {
+      try { toast('Uploading image…'); const blob = await shrink(file, DEMO ? 1000 : 1800); const path = await API.uploadPhoto('spec-' + sp.id, blob); sp.images.push({ path, caption: '' }); }
+      catch (er) { toast(errMsg(er), true); }
+    }
+    el.value = ''; await save(); drawImgs(); toast('Image added');
+  };
+  const redraw = () => afterPointer(draw);
+  app.onchange = async e => {
+    const el = e.target, v = el.type === 'checkbox' ? el.checked : el.value, ds = el.dataset; dirty = true;
+    if (el.id === 'simg') return uploadImgs(el);
+    if (ds.top) { sp[ds.top] = v; if (ds.top === 'ref_no') $('h1').textContent = v || 'New specification'; return; }
+    if (ds.d) { d[ds.d] = v; return; }
+    if (ds.p) {
+      const numeric = /nominal|tol|load|decimals/.test(ds.p) && ds.p !== 'extension.tolType';
+      setPath(ds.p, el.type === 'checkbox' ? v : numeric ? (v === '' ? null : v) : v);
+      if (ds.p === 'modulus.method' && SPEC_METHODS[v]) {
+        const M = SPEC_METHODS[v]; d.modulus.unit = M.unit;
+        if (d.modulus.points.every(p => num(p.nominal) === null)) d.modulus.points = M.points.map(at => ({ at, nominal: null }));
+        if (!d.extension.method || d.extension.method === Object.keys(SPEC_METHODS).find(k => k !== v)) { d.extension.method = v; d.extension.tol = M.extTol; d.extension.tolType = M.extType; }
+      }
+      if (ds.p === 'extension.method' && SPEC_METHODS[v]) { d.extension.tol = SPEC_METHODS[v].extTol; d.extension.tolType = SPEC_METHODS[v].extType; }
+      return redraw();
+    }
+    if (ds.mp !== undefined) { d.modulus.points[+ds.mp][ds.k] = v === '' ? null : v; return redraw(); }
+    if (ds.yr !== undefined) { d.yarns[+ds.yr][ds.k] = ds.k === 'weight' ? (v === '' ? null : v) : v; return ds.k === 'material' || ds.k === 'weight' ? redraw() : undefined; }
+    if (ds.cp !== undefined) { d.composition[+ds.cp][ds.k] = ds.k === 'pct' ? num(v) : v; return ds.k === 'pct' ? redraw() : undefined; }
+    if (ds.lg !== undefined) { d.logo[+ds.lg][ds.k] = v; return; }
+    if (ds.im !== undefined) { sp.images[+ds.im].caption = v; return; }
+  };
+  app.onclick = async e => {
+    const b = e.target.closest('button'); if (!b) return;
+    const ds = b.dataset;
+    if (b.id === 'ssave') { if (await save()) { toast('Specification saved'); if (isNew) location.hash = '#/spec/' + sp.id; else draw(); } return; }
+    if (b.id === 'mpadd') { d.modulus.points.push({ at: null, nominal: null }); draw(); }
+    if (ds.mpdel !== undefined) { d.modulus.points.splice(+ds.mpdel, 1); draw(); }
+    if (b.id === 'yradd') { d.yarns.push({ role: 'Other', desc: '', material: 'Polyester', weight: null }); draw(); }
+    if (ds.yrdel !== undefined) { d.yarns.splice(+ds.yrdel, 1); draw(); }
+    if (b.id === 'usecalc') { d.composition = calcComposition(d.yarns, +d.decimals || 0).lines.map(({ fiber, pct }) => ({ fiber, pct })); dirty = true; draw(); toast('Composition filled from the calculator'); }
+    if (b.id === 'cpadd') { d.composition.push({ fiber: '', pct: null }); draw(); }
+    if (ds.cpdel !== undefined) { d.composition.splice(+ds.cpdel, 1); draw(); }
+    if (b.id === 'lgadd') { d.logo.push({ label: d.logo.length ? '' : 'Logo Repeat Length', value: '' }); draw(); }
+    if (ds.lgdel !== undefined) { d.logo.splice(+ds.lgdel, 1); draw(); }
+    if (ds.imdel !== undefined) { if (await ask('Remove this image?')) { const [im] = sp.images.splice(+ds.imdel, 1); await save(); API.removePhoto(im.path); drawImgs(); } }
+    if (b.id === 'sdel') { if (await ask(`Delete specification ${sp.ref_no}?`)) { try { await API.deleteSpec(sp.id); location.hash = '#/specs'; } catch (er) { toast(errMsg(er), true); } } }
+  };
+  app.oninput = null;
+}
+
+/* printable specification sheet (same layout as the lab's Excel sheets) */
+async function viewSpecPrint(id) {
+  page('<div class="loading">Loading…</div>');
+  const sp = await API.getSpec(id), d = { ...specDefault(), ...sp.data };
+  const urls = await API.photoUrls((sp.images || []).map(i => i.path));
+  const wt = specWidthTol(d.width), er = extRange(d.extension) || {}, m = d.modulus;
+  const iso = /iso/i.test(m.method), single = m.points.length === 1;
+  const modTitle = iso && single ? `MODULUS (@${esc(m.points[0].at)}% EXTENSION) [${esc(m.method.replace(/\s+/g, ''))}]` : `MODULUS ${esc(m.method)}`;
+  const lines = t => String(t || '').split('\n').filter(Boolean).map(esc).join('<br>');
+  const box = (title, body) => `<td><h4>${title}</h4><div class="spv">${body || '&nbsp;'}</div></td>`;
+  const mtab = `<table class="spt"><tr><th>Unit</th>${m.points.map(p => `<th>${single ? esc(m.unit) : esc(p.at) + '% ' + esc(m.unit)}</th>`).join('')}</tr>
+    ${[['Minimum', 'min'], ['Nominal', 'nom'], ['Maximum', 'max']].map(([l, k]) => `<tr><td>${l}</td>${m.points.map(p => { const r = modRange(m, p.nominal) || {}; return `<td>${k === 'nom' ? esc(p.nominal ?? '') : r[k] ?? ''}</td>`; }).join('')}</tr>`).join('')}</table>`;
+  const etab = `<table class="spt"><tr><th>Unit</th><th>%</th></tr><tr><td>Minimum</td><td>${er.min ?? ''}</td></tr><tr><td>Nominal</td><td>${esc(d.extension.nominal ?? '')}</td></tr><tr><td>Maximum</td><td>${er.max ?? ''}</td></tr></table>`;
+  page(`<div class="noprint row-between"><a class="link" href="#/specs">← Specifications</a><div class="fbtns">${can('specs') ? `<a class="btn" href="#/spec/${id}">Edit</a>` : ''}<button class="btn primary" id="sprt">Print / Save PDF</button></div></div>
+  ${sp.status !== 'Issued' ? '<div class="noprint alert">Draft – set the status to Issued when the specification is final.</div>' : ''}
+  <article class="report specsheet">
+    <div class="sphead"><img src="${esc(LOGO)}" alt="Naturub"><h1>${esc(CFG.COMPANY)}</h1><h2>SPECIFICATION SHEET</h2></div>
+    <table class="spg">
+      <tr>${box('REF. NO', esc(sp.ref_no))}${box('DESCRIPTION', esc(sp.description))}</tr>
+      <tr>${box('WOVEN/KNITTED (GAUGE)', esc(d.construction) + (d.gauge ? ' (' + esc(d.gauge) + ')' : ''))}${box('TOTAL WIDTH', d.width.nominal ? `${esc(d.width.nominal)} mm &nbsp; ± ${wt === null ? '' : (+wt).toFixed(1)} mm` : '')}</tr>
+      <tr><td><h4>${modTitle}</h4><div class="spv left">${m.load ? `<div class="load">LOAD &nbsp; (${esc(m.load)} ${esc(m.unit)})</div>` : ''}${mtab}</div></td><td><h4>CONSTANT RATE OF EXTENSION [${esc(d.extension.method)}]</h4><div class="spv">${etab}</div></td></tr>
+      <tr>${box('COMPOSITION %', `<table class="spc">${(d.composition || []).map(c => `<tr><td>${esc(c.fiber)}</td><td>${esc(c.pct)}%</td></tr>`).join('')}</table>`)}${box('FINISHED ENDS PER 1cm [picks]', esc(d.picks))}</tr>
+      <tr>${box('WEIGHT / 100 cm', d.weight.nominal ? `${esc(d.weight.nominal)} g &nbsp;&nbsp; ± ${esc(d.weight.tol)}%` : '')}${box('JOINTS', esc(d.joints))}</tr>
+      <tr>${box('WARP YARN', lines(d.warp))}${box('WEFT YARN', lines(d.weft))}</tr>
+      <tr>${box('ELASTANE', lines(d.elastane))}${box('COLOUR FASTNESS', esc(d.fastness))}</tr>
+      <tr>${box(`SHRINKAGE (@ 50 °C) [${esc(d.shrinkMethod)}]`, esc(d.shrinkage))}${box('FINISHING ROUTE', esc(d.finishing))}</tr>
+      ${d.logo.length ? `<tr><td colspan="2"><h4>Logo Dimensions</h4><table class="spc">${d.logo.map(l => `<tr><td><b>${esc(l.label)}</b></td><td>${esc(l.value)}</td></tr>`).join('')}</table></td></tr>` : ''}
+      ${(sp.images || []).length ? `<tr><td colspan="2"><div class="spimgs">${sp.images.map(im => `<figure><img src="${esc(urls[im.path] || '')}" alt="">${im.caption ? `<figcaption>${esc(im.caption)}</figcaption>` : ''}</figure>`).join('')}</div></td></tr>` : ''}
+      ${d.remarks ? `<tr><td colspan="2"><h4>Remarks</h4><div class="spv left">${lines(d.remarks)}</div></td></tr>` : ''}
+      <tr><td colspan="2" class="spdate"><b>Date Created : ${esc(fmtDate(d.date))}</b><br>‘’ This specification is considered valid for a period of two years”.${sp.buyer ? ` &nbsp;·&nbsp; Buyer: ${esc(sp.buyer)}` : ''}</td></tr>
+    </table>
+    <p class="spfoot">“ COLOUR FASTNESS PROPERTIES &nbsp;&nbsp; WILL BE MET AT THE BULK STAGE EXCEPT NEON COLORS ”<br>Capacity allocated based on the machine availability at the time of PO placement.</p>
+  </article>`);
+  $('#sprt').onclick = () => { try { window.print(); } catch (e) { toast('Printing is not available here', true); } };
+}
+
 /* ------------------------------ help ------------------------------- */
 const HELP = [
   { group: 'Daily work', items: [
@@ -1623,8 +2066,17 @@ const HELP = [
     ['Submit a report for approval', 'Test sheet → bar at the bottom → Submit for approval (when every test has a result)', '#/', 'submit'],
     ['Approve or return a report', 'Samples → Awaiting approval → open the sample → Approve report / Return for correction', '#/', 'approve'],
     ['Print or save the report as PDF', 'Test sheet → View / print report → Print / Save PDF', '#/', ''],
-    ['Download the sample list for Excel', 'Samples → Export CSV', '#/', ''],
-    ['Daily, weekly or monthly summary', 'Menu → Reports → Daily / Weekly / Monthly, period, stage, buyer → Export CSV or Print', '#/reports', 'reports'],
+    ['Download the sample list (Excel or CSV)', 'Samples → Excel (or CSV)', '#/', ''],
+    ['Daily, weekly or monthly summary', 'Menu → Reports → Daily / Weekly / Monthly, period, stage, buyer → Excel (7 sheets), CSV or Print', '#/reports', 'reports'],
+  ] },
+  { group: 'Specifications', items: [
+    ['See or print a specification', 'Menu → Specifications → Print (on a phone: More → Specifications)', '#/specs', ''],
+    ['Create a specification', 'Specifications → + New specification → fill the sections → Save specification → Print / PDF', '#/spec/new', 'specs'],
+    ['Copy a specification', 'Specifications → Copy → new reference no.', '#/specs', 'specs'],
+    ['Calculate fiber composition', 'Specification → Fiber composition calculator → yarn weights (covered yarns split by their reference %) → Use as composition', '#/specs', 'specs'],
+    ['Add images to a specification', 'Specification → Images → + Add image (save the specification first)', '#/specs', 'specs'],
+    ['Covered spandex / rubber references', 'Specifications → Covered yarn refs → + Add reference or edit %', '#/yarns', ''],
+    ['Download specifications to Excel', 'Specifications → Excel', '#/specs', ''],
   ] },
   { group: 'Setup (Head of Laboratory / Administrator)', items: [
     ['Register a new buyer', 'Menu → Buyers → + Register new buyer → buyer name → tick test methods → Register buyer → set requirements → Save buyer format', '#/format/new', 'formats'],
@@ -1656,6 +2108,7 @@ function viewAccount() {
     <div class="actions"><button class="btn" id="out">Sign out</button><button class="btn primary" id="sv">Save</button></div>
   </div>
   <div class="card menu narrow-only">
+    <a href="#/specs">${ic('ruler')} Specifications</a>
     ${can('formats') ? `<a href="#/formats">${ic('doc')} Buyers & report formats</a><a href="#/methods">${ic('flask')} Test methods</a>` : ''}
     ${can('users') ? `<a href="#/users">${ic('users')} Users & rights</a>` : ''}
     ${can('reports') ? `<a href="#/reports">${ic('chart')} Summary reports</a>` : ''}

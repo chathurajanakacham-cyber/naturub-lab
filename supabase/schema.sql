@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 5
+--  Supabase database schema  –  version 6
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -49,8 +49,8 @@ create or replace function public.role_default(p_role text, p_right text)
 returns boolean language sql immutable as $$
   select case p_role
     when 'admin'      then true
-    when 'head'       then p_right in ('receive','enter','edit_req','submit','approve','formats','reports')
-    when 'supervisor' then p_right in ('receive','enter','edit_req','submit','reports')
+    when 'head'       then p_right in ('receive','enter','edit_req','submit','approve','formats','reports','specs')
+    when 'supervisor' then p_right in ('receive','enter','edit_req','submit','reports','specs')
     when 'technician' then p_right in ('receive','enter','edit_req')
     else false end;
 $$;
@@ -346,6 +346,94 @@ create policy "specimens delete" on storage.objects for delete to authenticated 
 do $$ begin
   alter publication supabase_realtime add table public.samples;
 exception when others then null; end $$;
+
+-- ---------- 9. Covered yarn references (covered spandex / rubber) -------
+-- Used to calculate fiber composition on specification sheets.
+create table if not exists public.yarn_refs (
+  id            uuid primary key default gen_random_uuid(),
+  code          text not null,          -- e.g. ECN000745
+  description   text,                   -- e.g. 560D covered spandex
+  fiber         text not null,          -- covering fiber: Polyester, Nylon …
+  fiber_pct     numeric not null,
+  elastane      text not null,          -- core: Spandex or Rubber
+  elastane_pct  numeric not null,
+  fiber_desc    text,                   -- e.g. 75D Polyester AI
+  elastane_desc text,                   -- e.g. 840D spandex
+  notes         text,
+  active        boolean not null default true,
+  updated_by    uuid references public.profiles(id) default auth.uid(),
+  updated_at    timestamptz not null default now()
+);
+create index if not exists yarn_refs_code_idx on public.yarn_refs(code);
+
+-- first time only: the lab's covered spandex list (C.S_REF_LIST.xlsx)
+insert into public.yarn_refs (code, description, fiber, fiber_pct, elastane, elastane_pct, fiber_desc, elastane_desc, notes)
+select * from (values
+  ('ECN000745','560d spandex','Polyester',62.0,'Spandex',38.0,'75D Polyester','Spandex',null),
+  ('ECN000186','','Polyester',42.0,'Rubber',58.0,'Polyester','Rubber',null),
+  ('ECN001306','','Polyester',29.0,'Rubber',71.0,'Polyester','Rubber',null),
+  ('ECN001535','Same as ECN00305','Polyester',39.0,'Rubber',61.0,'Polyester','Rubber',null),
+  ('ECN001547','','Polyester',64.0,'Rubber',36.0,'Polyester','Rubber',null),
+  ('ECN001580','','Polyester',39.0,'Rubber',61.0,'Polyester','Rubber','Same code appears twice in the list – check which % is right'),
+  ('ECN00305','840d spandex','Polyester',69.0,'Spandex',31.0,'Polyester','Spandex',null),
+  ('ECN001528','280D C.S','Nylon',53.0,'Spandex',47.0,'Nylon','Spandex',null),
+  ('ECN001661','560D C.S','Polyester',62.0,'Spandex',38.0,'Polyester','Spandex',null),
+  ('ECN000455','420D C.S','Polyester',64.0,'Spandex',36.0,'75D Polyester','Spandex',null),
+  ('ECN000861','840D C.S','Nylon',42.0,'Spandex',58.0,'70*2 S/Nylon','Spandex',null),
+  ('ECN001872','840D C.S','Polyester',47.0,'Spandex',53.0,'75D Poly AI','Spandex',null),
+  ('70/70 coverd spandex','','Nylon',75.0,'Spandex',25.0,'Nylon','Spandex',null),
+  ('840D c/spandex (ECN000536)','','Polyester',58.0,'Spandex',42.0,'Polyester','Spandex',null),
+  ('ECN0002157','','Polyester',63.0,'Spandex',37.0,'150D Polyester','840 spnadex',null),
+  ('ECN000536','','Polyester',60.0,'Spandex',40.0,'150D Polyester AI','840 spnadex',null),
+  ('ECN000701','','Nylon',54.8,'Spandex',45.2,'Nylon AI','560 Spandex',null),
+  ('ECN000304','','Polyester',62.5,'Rubber',37.5,'polyester AI','Rubber',null),
+  ('70/40 covered spandex','','Nylon',68.0,'Spandex',32.0,'Nylon','Spandex',null),
+  ('ECN002267','','Polyester',42.0,'Rubber',58.0,'polyester AI','Rubber',null),
+  ('ECN002280','','Singla AI',49.4,'Spandex',50.6,'Singla AI','Spandex','Same code appears twice in the list – check which % is right'),
+  ('ECN002315','','Polyester',64.0,'Spandex',36.0,'Polyester','Spandex',null),
+  ('ECN002403','','Nylon',43.0,'Spandex',57.0,'Nylon','Spandex',null),
+  ('ECN002280','','Nylon',40.0,'Spandex',60.0,'Nylon','Spandex','Same code appears twice in the list – check which % is right'),
+  ('ECN002271','','Nylon',44.0,'Spandex',56.0,'Nylon','Spandex',null),
+  ('ECN002409','','Nylon',33.0,'Rubber',67.0,'Nylon','Rubbar',null),
+  ('ECN002494','','Polyester',64.0,'Spandex',36.0,'Polyester','Spandex',null),
+  ('ECN002519','','Polyester',53.17,'Spandex',46.83,'Polyester','Spandex',null),
+  ('ECN002663','','Polyester',36.0,'Rubber',64.0,'Polyester','Rubber',null),
+  ('ECN001580','','Polyester',40.0,'Rubber',60.0,'Polyester','Rubber','Same code appears twice in the list – check which % is right'),
+  ('70/70 coverd spandex 24F','','Nylon',78.0,'Spandex',22.0,'Nylon','Spandex',null)
+) v(code, description, fiber, fiber_pct, elastane, elastane_pct, fiber_desc, elastane_desc, notes)
+where not exists (select 1 from public.yarn_refs);
+
+-- ---------- 10. Specification sheets ---------------------------------------
+create table if not exists public.specifications (
+  id          uuid primary key default gen_random_uuid(),
+  ref_no      text not null,           -- e.g. EKD001261
+  description text,
+  buyer       text,
+  status      text not null default 'Draft' check (status in ('Draft','Issued')),
+  data        jsonb not null default '{}'::jsonb,   -- all sheet fields
+  images      jsonb not null default '[]'::jsonb,   -- storage paths + captions
+  created_by  uuid references public.profiles(id) default auth.uid(),
+  created_at  timestamptz not null default now(),
+  updated_by  uuid references public.profiles(id) default auth.uid(),
+  updated_at  timestamptz not null default now()
+);
+create index if not exists specifications_ref_idx on public.specifications(ref_no);
+
+alter table public.yarn_refs      enable row level security;
+alter table public.specifications enable row level security;
+drop policy if exists "yarns read"  on public.yarn_refs;
+drop policy if exists "yarns write" on public.yarn_refs;
+create policy "yarns read"  on public.yarn_refs for select to authenticated using (public.is_staff());
+create policy "yarns write" on public.yarn_refs for all to authenticated using (public.has_right('specs')) with check (public.has_right('specs'));
+drop policy if exists "specs read"  on public.specifications;
+drop policy if exists "specs write" on public.specifications;
+create policy "specs read"  on public.specifications for select to authenticated using (public.is_staff());
+create policy "specs write" on public.specifications for all to authenticated using (public.has_right('specs')) with check (public.has_right('specs'));
+
+-- spec images go to the same photo store
+drop policy if exists "specimens upload" on storage.objects;
+create policy "specimens upload" on storage.objects for insert to authenticated
+  with check (bucket_id = 'specimens' and (public.has_right('enter') or public.has_right('specs')));
 
 -- =====================================================================
 --  AFTER you create your first user (Authentication > Users > Add user),

@@ -400,3 +400,28 @@ h1 { font-size: 1.6rem; }
 .ulogin { font-size: .84rem; color: var(--muted); }
 .ulogin b { color: var(--ink); } .ulogin .warn { color: var(--bad); font-weight: 700; }
 .okmsg { color: var(--ok); }
+
+/* v6: specifications, covered yarns */
+.w4 { width: 5.5rem; } .w6 { width: 7rem; } .w8 { width: 9rem; }
+.ytable td, .mtable td, .ctable td { padding: .3rem .35rem; }
+.ytable input, .mtable input, .ctable input, .ctable select { min-height: 38px; padding: .35rem .5rem; font-size: .9rem; }
+.ytable input { min-width: 7rem; }
+.calcline { background: #f6f8fc; border-radius: 10px; padding: .55rem .8rem; margin: .8rem 0 0; font-size: .9rem; }
+.calcbox { background: var(--sky); border: 1px solid #c9d6ff; border-radius: 12px; padding: .7rem .9rem; margin-top: .8rem; display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.warn { color: var(--bad); font-weight: 600; }
+.photos figure input { margin-top: .3rem; min-height: 34px; font-size: .85rem; }
+.specsheet { max-width: 820px; margin: 0 auto; padding: 1.4rem 1.8rem; }
+.sphead { text-align: center; margin-bottom: .6rem; }
+.sphead img { width: 84px; } .sphead h1 { font-size: 13px; margin: .2rem 0 0; color: #000; } .sphead h2 { font-size: 11px; margin: .15rem 0 0; color: #000; letter-spacing: .02em; }
+.spg { width: 100%; border-collapse: collapse; font-size: 11px; color: #000; }
+.spg > tbody > tr > td { border: 1px solid #222; vertical-align: top; width: 50%; padding: 3px 6px 8px; }
+.spg h4 { font-size: 11px; margin: 0 0 4px; font-weight: 700; }
+.spv { text-align: center; min-height: 18px; padding: 2px 0; } .spv.left { text-align: left; }
+.spv .load { font-weight: 700; margin-bottom: 4px; }
+.spt { border-collapse: collapse; margin: 0 auto; font-size: 10.5px; }
+.spt th, .spt td { border: 1px solid #555; padding: 1px 8px; text-align: right; } .spt th:first-child, .spt td:first-child { text-align: left; } .spt th { font-weight: 600; text-align: center; }
+.spc { border-collapse: collapse; margin: 0 auto; } .spc td { padding: 1px 14px 1px 0; text-align: left; }
+.spimgs { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; } .spimgs figure { margin: 0; text-align: center; } .spimgs img { max-width: 100%; max-height: 220px; } .spimgs figcaption { font-size: 10px; }
+.spdate { font-size: 10.5px; }
+.spfoot { color: #d00; font-size: 10.5px; margin-top: 1.4rem; }
+@media print { .specsheet { padding: 0; max-width: none; } }

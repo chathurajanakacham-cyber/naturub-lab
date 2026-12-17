@@ -1,7 +1,7 @@
 /* Service worker: lets the app install on phones and open quickly.
    Always tries the network first so updates from GitHub show at once. */
-const CACHE = 'naturub-lab-v5';
-const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'templates.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/logo.png', 'icons/mark.png'];
+const CACHE = 'naturub-lab-v2';
+const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'templates.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/logo.png', 'icons/mark.png', 'vendor/xlsx.full.min.js'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== CACHE).map(x => caches.delete(x)))).then(() => self.clients.claim())); });
 self.addEventListener('fetch', e => {
