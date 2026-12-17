@@ -1,0 +1,322 @@
+-- =====================================================================
+--  Naturub Accessories Egypt – Laboratory Test Results App
+--  Supabase database schema  –  version 4
+--
+--  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
+--  It is safe to run again: it creates what is missing and upgrades
+--  a version 1 database without deleting any data.
+-- =====================================================================
+
+-- ---------- 1. User profiles, roles and rights -------------------------
+-- Roles (default rights):
+--   technician  receive, enter results, edit requirements
+--   supervisor  + submit for approval, view summary reports
+--   head        + approve / return, manage buyer formats
+--   admin       everything, incl. manage users & rights, re-open reports
+-- The admin can switch any single right on/off per user (column "rights").
+create table if not exists public.profiles (
+  id          uuid primary key references auth.users(id) on delete cascade,
+  full_name   text,
+  role        text not null default 'technician'
+              check (role in ('technician','supervisor','head','admin')),
+  active      boolean not null default true,
+  created_at  timestamptz not null default now()
+);
+alter table public.profiles add column if not exists rights jsonb;   -- null = role defaults
+
+create or replace function public.handle_new_user()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  insert into public.profiles (id, full_name)
+  values (new.id, coalesce(new.raw_user_meta_data->>'full_name', split_part(new.email,'@',1)))
+  on conflict (id) do nothing;
+  return new;
+end $$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+create or replace function public.has_role(roles text[])
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.profiles
+                 where id = auth.uid() and active and role = any(roles));
+$$;
+
+-- Default rights of each role (keep in step with ROLE_RIGHTS in app.js)
+create or replace function public.role_default(p_role text, p_right text)
+returns boolean language sql immutable as $$
+  select case p_role
+    when 'admin'      then true
+    when 'head'       then p_right in ('receive','enter','edit_req','submit','approve','formats','reports')
+    when 'supervisor' then p_right in ('receive','enter','edit_req','submit','reports')
+    when 'technician' then p_right in ('receive','enter','edit_req')
+    else false end;
+$$;
+
+-- Does the logged-in user have this right?
+create or replace function public.has_right(p_right text)
+returns boolean language sql stable security definer set search_path = public as $$
+  select coalesce((
+    select case when p.rights ? p_right then (p.rights->>p_right)::boolean
+                else public.role_default(p.role, p_right) end
+    from public.profiles p where p.id = auth.uid() and p.active), false);
+$$;
+
+-- Only a user with the "users" right may change roles, rights or active
+create or replace function public.protect_role()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if (new.role is distinct from old.role or new.active is distinct from old.active
+      or new.rights is distinct from old.rights)
+     and auth.uid() is not null              -- SQL Editor (no user) is allowed
+     and not public.has_right('users') then
+    raise exception 'Only an administrator can change user rights';
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists profiles_protect_role on public.profiles;
+create trigger profiles_protect_role before update on public.profiles
+  for each row execute function public.protect_role();
+
+-- ---------- 2. Buyer report formats (made in the app) ------------------
+create table if not exists public.buyer_formats (
+  code        text primary key,
+  label       text not null,
+  data        jsonb not null,          -- sections, tests, requirements
+  active      boolean not null default true,
+  updated_by  uuid references public.profiles(id) default auth.uid(),
+  updated_at  timestamptz not null default now()
+);
+
+-- Test methods made in the app (copied from another method and adjusted)
+create table if not exists public.test_methods (
+  code        text primary key,
+  name        text not null,
+  data        jsonb not null,          -- category, standard, conditions, result lines
+  active      boolean not null default true,
+  updated_by  uuid references public.profiles(id) default auth.uid(),
+  updated_at  timestamptz not null default now()
+);
+
+-- ---------- 3. Samples (one row = one lab report) ---------------------
+create sequence if not exists public.report_seq;
+
+create table if not exists public.samples (
+  id               uuid primary key default gen_random_uuid(),
+  report_no        text unique,
+  stage            text not null check (stage in
+                     ('sample_room','production','extra_duty_sample',
+                      'extra_duty_production','tape_setting')),
+  sample_type      text not null check (sample_type in ('Sample','Production')),
+  template_code    text not null,
+  buyer_name       text,
+  customer_name    text,
+  job_po           text,
+  reference_no     text,
+  item_description text,
+  color            text,
+  priority         text not null default 'Normal' check (priority in ('Normal','Urgent')),
+  due_date         date,
+  notes            text,
+  tests            jsonb not null,
+  params           jsonb not null default '{}'::jsonb,
+  status           text not null default 'received' check (status in
+                     ('received','testing','submitted','approved','returned')),
+  overall          text check (overall in ('PASS','FAIL','DATA')),
+  remarks          text,
+  return_note      text,
+  photos           jsonb not null default '[]'::jsonb,
+  received_by      uuid references public.profiles(id) default auth.uid(),
+  received_at      timestamptz not null default now(),
+  tested_by        uuid references public.profiles(id),
+  tested_at        timestamptz,
+  approved_by      uuid references public.profiles(id),
+  approved_at      timestamptz,
+  updated_at       timestamptz not null default now()
+);
+alter table public.samples add column if not exists summary jsonb;   -- counts + failed tests, for reports
+
+alter table public.samples add column if not exists machine_no text;           -- extra duty
+
+-- Job & Reference numbers are required for Production, both Extra duty stages
+-- and Tape setting; Extra duty also needs the Machine number.
+alter table public.samples drop constraint if exists samples_job_ref_required;
+alter table public.samples add constraint samples_job_ref_required check (
+  stage not in ('production','extra_duty_sample','extra_duty_production','tape_setting')
+  or (coalesce(job_po,'') <> '' and coalesce(reference_no,'') <> '')) not valid;
+alter table public.samples drop constraint if exists samples_machine_required;
+alter table public.samples add constraint samples_machine_required check (
+  stage not in ('extra_duty_sample','extra_duty_production') or coalesce(machine_no,'') <> '') not valid;
+
+create index if not exists samples_status_idx on public.samples(status);
+create index if not exists samples_stage_idx  on public.samples(stage);
+create index if not exists samples_recv_idx   on public.samples(received_at desc);
+
+create or replace function public.samples_before_insert()
+returns trigger language plpgsql as $$
+begin
+  if new.report_no is null or new.report_no = '' then
+    new.report_no := 'NAE-LAB-' || to_char(now(),'YY') || '-' ||
+                     lpad(nextval('public.report_seq')::text, 5, '0');
+  end if;
+  new.received_by := coalesce(new.received_by, auth.uid());
+  return new;
+end $$;
+
+drop trigger if exists samples_bi on public.samples;
+create trigger samples_bi before insert on public.samples
+  for each row execute function public.samples_before_insert();
+
+create or replace function public.samples_before_update()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  new.updated_at := now();
+  if auth.uid() is null then return new; end if;   -- SQL Editor
+  if old.status = 'approved' and not public.has_right('reopen') then
+    raise exception 'Report % is approved and locked', old.report_no;
+  end if;
+  if new.status in ('approved','returned') and new.status is distinct from old.status
+     and not public.has_right('approve') then
+    raise exception 'Only the Head of the Laboratory can approve or return reports';
+  end if;
+  if new.status = 'submitted' and old.status <> 'submitted'
+     and not public.has_right('submit') then
+    raise exception 'You do not have the right to submit reports for approval';
+  end if;
+  if new.status = 'approved' and old.status <> 'approved' then
+    new.approved_by := auth.uid();  new.approved_at := now();
+  end if;
+  if new.status = 'submitted' and old.status <> 'submitted' then
+    new.tested_by := auth.uid();    new.tested_at := now();
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists samples_bu on public.samples;
+create trigger samples_bu before update on public.samples
+  for each row execute function public.samples_before_update();
+
+-- ---------- 4. Test results ------------------------------------------
+create table if not exists public.test_results (
+  sample_id   uuid not null references public.samples(id) on delete cascade,
+  test_id     text not null,
+  req         jsonb not null default '{}'::jsonb,
+  value       jsonb,
+  verdict     text check (verdict in ('PASS','FAIL','DATA')),
+  override    text check (override in ('PASS','FAIL','DATA')),
+  comment     text,
+  updated_by  uuid references public.profiles(id) default auth.uid(),
+  updated_at  timestamptz not null default now(),
+  primary key (sample_id, test_id)
+);
+
+create or replace function public.results_guard()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare st text;
+begin
+  select status into st from public.samples where id = coalesce(new.sample_id, old.sample_id);
+  if st in ('submitted','approved') and auth.uid() is not null and not public.has_right('reopen') then
+    raise exception 'Results are locked: the report is %', st;
+  end if;
+  if tg_op <> 'DELETE' then
+    new.updated_by := coalesce(auth.uid(), new.updated_by);
+    new.updated_at := now();
+    return new;
+  end if;
+  return old;
+end $$;
+
+drop trigger if exists results_guard_trg on public.test_results;
+create trigger results_guard_trg before insert or update or delete on public.test_results
+  for each row execute function public.results_guard();
+
+-- ---------- 5. History ----------------------------------------------
+create table if not exists public.sample_events (
+  id         bigint generated always as identity primary key,
+  sample_id  uuid not null references public.samples(id) on delete cascade,
+  action     text not null,
+  note       text,
+  user_id    uuid references public.profiles(id) default auth.uid(),
+  created_at timestamptz not null default now()
+);
+create index if not exists sample_events_sample_idx on public.sample_events(sample_id);
+
+-- ---------- 6. Row Level Security -----------------------------------
+alter table public.profiles      enable row level security;
+alter table public.buyer_formats enable row level security;
+alter table public.test_methods  enable row level security;
+alter table public.samples       enable row level security;
+alter table public.test_results  enable row level security;
+alter table public.sample_events enable row level security;
+
+create or replace function public.is_staff()
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.profiles where id = auth.uid() and active);
+$$;
+
+drop policy if exists "profiles read"   on public.profiles;
+drop policy if exists "profiles update" on public.profiles;
+create policy "profiles read"   on public.profiles for select to authenticated using (true);
+create policy "profiles update" on public.profiles for update to authenticated
+  using (id = auth.uid() or public.has_right('users'));
+
+drop policy if exists "formats read"  on public.buyer_formats;
+drop policy if exists "formats write" on public.buyer_formats;
+create policy "formats read"  on public.buyer_formats for select to authenticated using (public.is_staff());
+create policy "formats write" on public.buyer_formats for all to authenticated
+  using (public.has_right('formats')) with check (public.has_right('formats'));
+
+drop policy if exists "methods read"  on public.test_methods;
+drop policy if exists "methods write" on public.test_methods;
+create policy "methods read"  on public.test_methods for select to authenticated using (public.is_staff());
+create policy "methods write" on public.test_methods for all to authenticated
+  using (public.has_right('formats')) with check (public.has_right('formats'));
+
+drop policy if exists "samples read"   on public.samples;
+drop policy if exists "samples insert" on public.samples;
+drop policy if exists "samples update" on public.samples;
+drop policy if exists "samples delete" on public.samples;
+create policy "samples read"   on public.samples for select to authenticated using (public.is_staff());
+create policy "samples insert" on public.samples for insert to authenticated with check (public.has_right('receive'));
+create policy "samples update" on public.samples for update to authenticated
+  using (public.has_right('enter') or public.has_right('submit') or public.has_right('approve'));
+create policy "samples delete" on public.samples for delete to authenticated using (public.has_role(array['admin']));
+
+drop policy if exists "results read"  on public.test_results;
+drop policy if exists "results write" on public.test_results;
+create policy "results read"  on public.test_results for select to authenticated using (public.is_staff());
+create policy "results write" on public.test_results for all to authenticated
+  using (public.has_right('enter')) with check (public.has_right('enter'));
+
+drop policy if exists "events read"   on public.sample_events;
+drop policy if exists "events insert" on public.sample_events;
+create policy "events read"   on public.sample_events for select to authenticated using (public.is_staff());
+create policy "events insert" on public.sample_events for insert to authenticated with check (public.is_staff());
+
+-- ---------- 7. Photo storage ----------------------------------------
+insert into storage.buckets (id, name, public)
+values ('specimens', 'specimens', false)
+on conflict (id) do nothing;
+
+drop policy if exists "specimens read"   on storage.objects;
+drop policy if exists "specimens upload" on storage.objects;
+drop policy if exists "specimens delete" on storage.objects;
+create policy "specimens read"   on storage.objects for select to authenticated using (bucket_id = 'specimens');
+create policy "specimens upload" on storage.objects for insert to authenticated with check (bucket_id = 'specimens' and public.has_right('enter'));
+create policy "specimens delete" on storage.objects for delete to authenticated using (bucket_id = 'specimens' and public.has_right('enter'));
+
+-- ---------- 8. Live updates -----------------------------------------
+do $$ begin
+  alter publication supabase_realtime add table public.samples;
+exception when others then null; end $$;
+
+-- =====================================================================
+--  AFTER you create your first user (Authentication > Users > Add user),
+--  make yourself admin (change the e-mail) and run:
+--
+--  update public.profiles set role = 'admin'
+--  where id = (select id from auth.users where email = 'you@naturubeg.com');
+-- =====================================================================

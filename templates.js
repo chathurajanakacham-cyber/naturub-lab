@@ -1,5 +1,5 @@
 /* =====================================================================
-   TEST METHODS and BUYER FORMATS (built-in)                version 3
+   TEST METHODS and BUYER FORMATS (built-in)                version 4
 
    A TEST METHOD is one test as it is requested, e.g. "CF to Washing
    [ISO 105-C06]" – it holds all its result lines (color change AND
@@ -20,7 +20,10 @@
              range  – Min / Max          min / max – one limit
              grade  – grey-scale ≥ min   stain – 6 multifibre grades ≥ min
              eval   – Satisfactory / Not satisfactory
-             pair   – two readings (hand stretch, ±20 mm = 2.0 cm)
+             pair   – two readings (from – to)
+             hand   – hand stretch: from (default 10 cm) – stretched to;
+                      the stretched length must be claim ± tolerance (2.0 cm)
+             text   – text result; PASS when it matches the required text
              data   – reported as DATA only
      req     default requirement (blank = filled in on the test sheet)
    ===================================================================== */
@@ -40,21 +43,21 @@
   const METHODS = [
     M('WEIGHT', PHY, 'Weight per meter', 'ASTM D3776', [L('weight', 'Weight', 'g/m', 'claim', claim(5))]),
     M('WIDTH', PHY, 'Width', 'In-house', [L('width', 'Width', 'mm', 'claim', { claim: null, tol: null, tolType: 'abs', auto: 'width' })]),
-    M('HAND', PHY, 'Hand Stretch', 'In-house', [L('hand', 'Hand Stretch', 'mm', 'pair', claim(20, 'abs'), { note: '± 2.0 cm of claim' })]),
+    M('HAND', PHY, 'Hand Stretch', 'In-house', [L('hand', 'Hand Stretch', 'cm', 'hand', { from: 10, claim: null, tol: 2, tolType: 'abs' })]),
     M('PICKS', PHY, 'Picks', 'In-house', [L('picks', 'Picks', 'count per 1 cm', 'data')]),
 
     M('STRETCH_ASTM', ELO, 'Stretch & Modulus', 'ASTM D4964', [
-      L('ext', 'Extension', '%', 'claim', claim(10)),
+      L('ext', 'Extension', '%', 'claim', claim(5)),
       L('mod30', 'Modulus at 30%', 'lbs', 'claim', claim(25)), L('mod50', 'Modulus at 50%', 'lbs', 'claim', claim(25)), L('mod70', 'Modulus at 70%', 'lbs', 'claim', claim(25)),
       L('rec', 'Recovery @ 30 secs', '%', 'min', { min: 85 }),
     ], [LOAD('lbs')]),
     M('STRETCH_ISO', ELO, 'Stretch & Modulus', 'ISO 20932', [
-      L('ext', 'Extension', '%', 'claim', claim(10)),
+      L('ext', 'Extension', '%', 'claim', claim(10, 'abs')),
       L('mod', 'Modulus', 'kgf', 'claim', claim(25)),
       L('rec1', 'Recovery – 1 min', '%', 'min', { min: null }), L('rec30', 'Recovery – 30 min', '%', 'min', { min: null }),
     ], [LOAD('kgf'), { key: 'at_ext', label: '@ % Extension' }]),
     M('STRETCH_LTD06', ELO, 'Stretch & Modulus', 'LTD 06', [
-      L('ext', 'Extension', '%', 'claim', claim(10)),
+      L('ext', 'Extension', '%', 'claim', claim(5)),
       ...[20, 40, 60, 80].map(p => L('mod' + p, 'Modulus at ' + p + '%', 'lbs', 'claim', claim(25))),
       L('rec30s', 'Recovery @ 30 secs', '%', 'min', { min: 85 }), L('recm', 'Recovery Machine – Immediate', '%', 'data', {}, { note: 'Report actual' }),
     ], [LOAD('lbs')]),
@@ -87,7 +90,7 @@
 
     // Tape setting: stretchability only, tolerance fixed for every buyer
     M('TAPE_ASTM', TAPE, 'Stretchability', 'ASTM D4964', [L('ext', 'Stretch (Extension)', '%', 'claim', { claim: null, tol: 5, tolType: '%', lock: true })], [LOAD('lbs')], { stage: 'tape_setting' }),
-    M('TAPE_ISO', TAPE, 'Stretchability', 'ISO 20932', [L('ext', 'Stretch (Extension)', '%', 'claim', { claim: null, tol: 10, tolType: '%', lock: true })], [LOAD('kgf')], { stage: 'tape_setting' }),
+    M('TAPE_ISO', TAPE, 'Stretchability', 'ISO 20932', [L('ext', 'Stretch (Extension)', '%', 'claim', { claim: null, tol: 10, tolType: 'abs', lock: true })], [LOAD('kgf')], { stage: 'tape_setting' }),
   ];
   const BY = Object.fromEntries(METHODS.map(m => [m.code, m]));
 
@@ -189,7 +192,8 @@
   const PRESETS = [
     { group: 'Stretch & recovery', items: [
       { label: 'Modulus at … % extension', ask: 'Modulus at what % extension?', row: { name: 'Modulus at {n}%', unit: 'lbs', kind: 'claim', req: claim(25) } },
-      { label: 'Extension', row: { name: 'Extension', unit: '%', kind: 'claim', req: claim(10) } },
+      { label: 'Extension (ASTM / LTD ±5%)', row: { name: 'Extension', unit: '%', kind: 'claim', req: claim(5) } },
+      { label: 'Extension (ISO ±10)', row: { name: 'Extension', unit: '%', kind: 'claim', req: claim(10, 'abs') } },
       { label: 'Recovery @ 30 secs', row: { name: 'Recovery @ 30 secs', unit: '%', kind: 'min', req: { min: 85 } } },
       { label: 'Recovery – 1 min', row: { name: 'Recovery – 1 min', unit: '%', kind: 'min', req: { min: 85 } } },
       { label: 'Recovery – 30 min', row: { name: 'Recovery – 30 min', unit: '%', kind: 'min', req: { min: 85 } } },
@@ -215,12 +219,14 @@
   const STAGES = {
     sample_room: { label: 'Sample Room', type: 'Sample', job: 'none' },
     production: { label: 'Production Request', type: 'Production', job: 'required' },
-    extra_duty_sample: { label: 'Extra Duty – Sample', type: 'Sample', job: 'none', pick: true },
-    extra_duty_production: { label: 'Extra Duty – Production', type: 'Production', job: 'required', pick: true },
+    extra_duty_sample: { label: 'Extra Duty – Sample', type: 'Sample', job: 'required', extra: true },
+    extra_duty_production: { label: 'Extra Duty – Production', type: 'Production', job: 'required', extra: true },
     tape_setting: { label: 'Tape Setting', type: 'Production', job: 'required', tape: true },
   };
   const CATS = [PHY, ELO, DIM, CF, TAPE];
+  // extra duty: these are always tested, and one stretch method is chosen
+  const EXTRA = { mandatory: ['WEIGHT', 'HAND'], stretch: ['STRETCH_ASTM', 'STRETCH_ISO', 'STRETCH_LTD06'] };
   const GRADES = ['1', '1-2', '2', '2-3', '3', '3-4', '4', '4-5', '5'];
 
-  window.LAB = { METHODS, TEMPLATES, LIBRARY, PRESETS, STAGES, CATS, GRADES, STAIN };
+  window.LAB = { METHODS, TEMPLATES, LIBRARY, PRESETS, STAGES, CATS, EXTRA, GRADES, STAIN };
 })();
