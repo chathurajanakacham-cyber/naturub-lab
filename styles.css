@@ -431,3 +431,11 @@ h1 { font-size: 1.6rem; }
 .iconbtn:hover { background: #d6e2ff; }
 .specbar { display: flex; justify-content: space-between; align-items: center; gap: .6rem; flex-wrap: wrap; background: #f6f8fc; border-radius: 10px; padding: .5rem .7rem; margin-top: .6rem; font-size: .88rem; }
 .specbar > span { display: flex; align-items: center; gap: .4rem; }
+.sigrow { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin: .2rem 0 .4rem; }
+.sigbox { display: inline-flex; align-items: center; min-height: 44px; min-width: 120px; padding: 2px 8px; border: 1px dashed #c9d3e6; border-radius: 8px; background: #fff; }
+.sigbox img { max-height: 52px; max-width: 220px; }
+#mysig img { max-height: 80px; }
+.sign.three { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
+.sigimg { display: block; max-height: 46px; max-width: 100%; margin: 4px 0 -2px; }
+.sigspace { display: block; height: 46px; }
+@media (max-width: 720px) { .sign.three { grid-template-columns: 1fr; } }

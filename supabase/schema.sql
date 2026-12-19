@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 9
+--  Supabase database schema  –  version 10
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -23,6 +23,7 @@ create table if not exists public.profiles (
   created_at  timestamptz not null default now()
 );
 alter table public.profiles add column if not exists rights jsonb;   -- null = role defaults
+alter table public.profiles add column if not exists signature text; -- e-signature image (storage path), set by the administrator
 
 create or replace function public.handle_new_user()
 returns trigger language plpgsql security definer set search_path = public as $$
@@ -49,9 +50,9 @@ create or replace function public.role_default(p_role text, p_right text)
 returns boolean language sql immutable as $$
   select case p_role
     when 'admin'      then true
-    when 'head'       then p_right in ('receive','enter','edit_req','submit','approve','formats','reports','specs')
-    when 'supervisor' then p_right in ('receive','enter','edit_req','submit','reports','specs')
-    when 'technician' then p_right in ('receive','enter','edit_req')
+    when 'head'       then p_right in ('receive','enter','edit_req','delete_req','submit','approve','formats','reports','specs')
+    when 'supervisor' then p_right in ('receive','enter','edit_req','delete_req','submit','reports','specs')
+    when 'technician' then p_right in ('receive','enter','edit_req','delete_req')
     else false end;
 $$;
 
@@ -69,10 +70,10 @@ create or replace function public.protect_role()
 returns trigger language plpgsql security definer set search_path = public as $$
 begin
   if (new.role is distinct from old.role or new.active is distinct from old.active
-      or new.rights is distinct from old.rights)
+      or new.rights is distinct from old.rights or new.signature is distinct from old.signature)
      and auth.uid() is not null              -- SQL Editor (no user) is allowed
      and not public.has_right('users') then
-    raise exception 'Only an administrator can change user rights';
+    raise exception 'Only an administrator can change user rights or signatures';
   end if;
   return new;
 end $$;
@@ -482,6 +483,45 @@ begin
 end $$;
 revoke all on function public.admin_clear(text) from public, anon;
 grant execute on function public.admin_clear(text) to authenticated;
+
+-- ---------- 12. Delete a test request before it is submitted for approval ----------
+create table if not exists public.deleted_requests (
+  id             bigint generated always as identity primary key,
+  sample_id      uuid,
+  report_no      text,
+  stage          text,
+  reference_no   text,
+  buyer_name     text,
+  item_description text,
+  status         text,
+  reason         text not null,
+  deleted_by     uuid references public.profiles(id) default auth.uid(),
+  deleted_at     timestamptz not null default now()
+);
+alter table public.deleted_requests enable row level security;
+drop policy if exists "deleted read" on public.deleted_requests;
+create policy "deleted read" on public.deleted_requests for select to authenticated using (public.is_staff());
+
+create or replace function public.delete_request(p_id uuid, p_reason text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare s public.samples;
+begin
+  if not public.has_right('delete_req') then
+    raise exception 'You do not have the right to delete test requests';
+  end if;
+  select * into s from public.samples where id = p_id;
+  if not found then raise exception 'Test request not found'; end if;
+  if s.status not in ('received','testing','returned') then
+    raise exception 'Report % is already submitted or approved and cannot be deleted', s.report_no;
+  end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please give a reason'; end if;
+  insert into public.deleted_requests (sample_id, report_no, stage, reference_no, buyer_name, item_description, status, reason)
+  values (s.id, s.report_no, s.stage, s.reference_no, s.buyer_name, s.item_description, s.status, trim(p_reason));
+  delete from public.samples where id = p_id;           -- results and history go with it
+  return s.photos;                                      -- the app removes these photo files
+end $$;
+revoke all on function public.delete_request(uuid, text) from public, anon;
+grant execute on function public.delete_request(uuid, text) to authenticated;
 
 -- =====================================================================
 --  AFTER you create your first user (Authentication > Users > Add user),

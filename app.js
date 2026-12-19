@@ -18,14 +18,14 @@ const STATUS = {
 const OPEN = ['received', 'testing', 'returned'];
 const ROLE_LABEL = { technician: 'Technician', supervisor: 'Lab Supervisor', head: 'Head of Laboratory', admin: 'Administrator' };
 const RIGHTS = [
-  ['receive', 'Receive samples'], ['enter', 'Enter results'], ['edit_req', 'Edit requirements & tests'],
+  ['receive', 'Receive samples'], ['enter', 'Enter results'], ['edit_req', 'Edit requirements & tests'], ['delete_req', 'Delete test requests (before submission)'],
   ['submit', 'Submit for approval'], ['approve', 'Approve / return reports'], ['reopen', 'Re-open approved reports'],
   ['formats', 'Create & edit buyer formats'], ['specs', 'Create & edit specifications'], ['reports', 'View summary reports'], ['users', 'Manage users & rights'],
 ];
 const ROLE_RIGHTS = {   // keep in step with role_default() in supabase/schema.sql
-  technician: ['receive', 'enter', 'edit_req'],
-  supervisor: ['receive', 'enter', 'edit_req', 'submit', 'reports', 'specs'],
-  head: ['receive', 'enter', 'edit_req', 'submit', 'approve', 'formats', 'reports', 'specs'],
+  technician: ['receive', 'enter', 'edit_req', 'delete_req'],
+  supervisor: ['receive', 'enter', 'edit_req', 'delete_req', 'submit', 'reports', 'specs'],
+  head: ['receive', 'enter', 'edit_req', 'delete_req', 'submit', 'approve', 'formats', 'reports', 'specs'],
   admin: RIGHTS.map(r => r[0]),
 };
 const KINDS = {
@@ -356,6 +356,16 @@ function supaApi() {
       }
       return data.user;
     },
+    async deleteRequest(id, reason) {
+      const { data, error } = await sb.rpc('delete_request', { p_id: id, p_reason: reason }); if (error) throw error;
+      const paths = (data || []).filter(Boolean); if (paths.length) await sb.storage.from('specimens').remove(paths);
+    },
+    async deletedRequests() { const { data } = await sb.from('deleted_requests').select('*').order('deleted_at', { ascending: false }).limit(100); return data || []; },
+    async uploadSignature(uid, blob) {
+      const path = `signatures/${uid}-${Date.now()}.png`;
+      const { error } = await sb.storage.from('specimens').upload(path, blob, { contentType: 'image/png' }); if (error) throw error;
+      return path;
+    },
     async setUserPassword(id, password) { const { error } = await sb.rpc('admin_set_password', { p_user: id, p_password: password }); if (error) throw error; },
     async userLogins() { const { data, error } = await sb.rpc('user_logins'); if (error) return {}; return Object.fromEntries((data || []).map(r => [r.id, r])); },
     async adminClear(what) {
@@ -473,6 +483,15 @@ function demoApi() {
     subscribe() { return () => { }; },
     onAuth() { },
     async setUserPassword() { },
+    async deleteRequest(id, reason) {
+      const d = load(), s = d.samples.find(x => x.id === id);
+      if (!can('delete_req')) throw new Error('You do not have the right to delete test requests');
+      if (!OPEN.includes(s.status)) throw new Error(`Report ${s.report_no} is already submitted or approved and cannot be deleted`);
+      (d.deleted = d.deleted || []).unshift({ report_no: s.report_no, stage: s.stage, reference_no: s.reference_no, buyer_name: s.buyer_name, item_description: s.item_description, status: s.status, reason, deleted_by: me?.id, deleted_at: new Date().toISOString() });
+      d.samples = d.samples.filter(x => x.id !== id); delete d.results[id]; d.events = d.events.filter(e => e.sample_id !== id); save();
+    },
+    async deletedRequests() { return clone(load().deleted || []); },
+    async uploadSignature(uid, blob) { return await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(blob); }); },
     async adminClear(what) { const d = load(); let n;
       if (what === 'reports') { n = d.samples.length; d.samples = []; d.results = {}; d.events = []; d.counters = {}; d.cleared = true; }
       else { n = (d.specs || []).length; d.specs = []; }
@@ -1070,6 +1089,7 @@ async function viewSample(id) {
       h = can('submit')
         ? `<button class="btn primary" id="submit" ${complete ? '' : 'disabled'}>Submit for approval${ov ? ' · ' + ov : ''}</button>${complete ? '' : '<span class="muted small">Enter all results to submit.</span>'}`
         : '<span class="muted">Results save automatically. A Lab Supervisor submits the report for approval.</span>';
+      if (can('delete_req')) h += '<button class="btn bad" id="delreq">Delete request</button>';
     } else if (s.status === 'submitted') {
       h = can('approve')
         ? `<button class="btn ok" id="approve">Approve report · ${esc(s.overall)}</button><button class="btn bad" id="ret">Return for correction</button>`
@@ -1082,6 +1102,13 @@ async function viewSample(id) {
       if (!await ask(`Submit ${s.report_no} for approval with overall result ${ov}? Results will be locked.`)) return;
       await flushAll();
       await changeStatus({ status: 'submitted', overall: ov, remarks: $('#remarks').value, summary: summaryOf(s.tests.sections, R), tests: s.tests }, 'Submitted for approval', ov);
+    });
+    $('#delreq') && ($('#delreq').onclick = async () => {
+      const reason = await modal(`<h3>Delete test request ${esc(s.report_no)}?</h3><p class="muted small">The request, its results, photos and history are removed. Only requests not yet submitted for approval can be deleted. The deletion and your reason are kept in the deletion log.</p>
+        <label>Reason <em class="reqstar">*</em><textarea id="dreason" rows="2" placeholder="e.g. Received twice, wrong buyer selected"></textarea></label>`,
+        d => { const v = d.querySelector('#dreason').value.trim(); if (!v) { d.querySelector('#dreason').focus(); return undefined; } return v; });
+      if (!reason) return;
+      try { await API.deleteRequest(id, reason); toast(`Test request ${s.report_no} deleted`); location.hash = '#/'; } catch (er) { toast(errMsg(er), true); }
     });
     $('#approve') && ($('#approve').onclick = async () => { if (await ask('Approve report ' + s.report_no + ' (' + s.overall + ')?')) await changeStatus({ status: 'approved' }, 'Approved', s.overall); });
     $('#ret') && ($('#ret').onclick = async () => { const n = await ask('What needs to be corrected?', true); if (n) await changeStatus({ status: 'returned', return_note: n }, 'Returned', n); });
@@ -1253,6 +1280,15 @@ async function viewSample(id) {
   drawPhotos(); progress();
 }
 
+function shrinkPng(file, max) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => { const k = Math.min(1, max / Math.max(img.width, img.height)), c = document.createElement('canvas');
+      c.width = Math.round(img.width * k); c.height = Math.round(img.height * k); c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      c.toBlob(b => (b ? res(b) : rej(new Error('Could not read image'))), 'image/png'); URL.revokeObjectURL(img.src); };
+    img.onerror = () => rej(new Error('Could not read image')); img.src = URL.createObjectURL(file);
+  });
+}
 function shrink(file, max) {
   return new Promise((res, rej) => {
     const img = new Image();
@@ -1283,7 +1319,13 @@ async function viewReport(id) {
   page('<div class="loading">Loading…</div>');
   const [s, res] = await Promise.all([API.getSample(id), API.results(id)]);
   const R = Object.fromEntries(res.map(r => [r.test_id, r])), dec = s.tests.gradeDecimal, tape = s.tests.style === 'tape' || s.stage === 'tape_setting';
-  const urls = await API.photoUrls(s.photos || []);
+  // technician = the person who entered most of the results
+  const cnt = {}; res.forEach(r => { if (r.updated_by && r.value !== null && r.value !== undefined) cnt[r.updated_by] = (cnt[r.updated_by] || 0) + 1; });
+  const tech = Object.entries(cnt).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+  const sigPaths = [tech, s.tested_by, s.approved_by].map(u => u && S.people[u]?.signature).filter(Boolean);
+  const urls = await API.photoUrls([...(s.photos || []), ...sigPaths]);
+  const signBox = (title, uid, when, how) => { const sig = uid && when && S.people[uid]?.signature;
+    return `<div><span>${esc(title)}</span>${sig ? `<img class="sigimg" src="${esc(urls[sig] || '')}" alt="Signature of ${esc(who(uid))}">` : '<i class="sigspace"></i>'}<b>${esc(who(uid) || ' ')}</b><small>${when ? how + ' · ' + fmtDate(when) : 'Signature / Date'}</small></div>`; };
   const rows = allRows(s), sm = summaryOf(s.tests.sections, R), ov = s.overall || overallOf(rows, R);
   const P = (sec, k) => s.params?.[sec]?.[k];
   const job = STAGES[s.stage].job !== 'none';
@@ -1323,9 +1365,10 @@ async function viewReport(id) {
     </table>
     ${(s.photos || []).length ? `<div class="rbox"><h3>Tested specimens</h3><div class="rphotos">${s.photos.map((p, i) => `<figure><img src="${esc(urls[p] || '')}"><figcaption>Specimen ${i + 1}</figcaption></figure>`).join('')}</div></div>` : ''}
     <div class="rbox"><h3>Remarks</h3><p>${esc(s.remarks || '—')}</p></div>
-    <div class="sign">
-      <div><span>Tested by – ${esc(s.tests.testedBy || 'Laboratory Supervisor')}</span><b>${esc(who(s.tested_by) || ' ')}</b><small>${s.tested_at ? 'Signed electronically · ' + fmtDate(s.tested_at) : 'Signature / Date'}</small></div>
-      <div><span>Approved by – Head of the Laboratory</span><b>${esc(who(s.approved_by) || ' ')}</b><small>${s.approved_at ? 'Approved electronically · ' + fmtDate(s.approved_at) : 'Signature / Date'}</small></div>
+    <div class="sign three">
+      ${signBox('Tested by – Laboratory Technician', tech, s.tested_at, 'Signed electronically')}
+      ${signBox('Checked by – ' + (s.tests.testedBy || 'Laboratory Supervisor'), s.tested_by, s.tested_at, 'Submitted electronically')}
+      ${signBox('Approved by – Head of the Laboratory', s.approved_by, s.approved_at, 'Approved electronically')}
     </div>
     <footer class="rfoot">The results relate only to the items tested. This report shall not be reproduced except in full without the written approval of the laboratory. · ${esc(s.report_no)} · Printed ${fmtDT(new Date())}</footer>
   </article>`);
@@ -1710,6 +1753,9 @@ async function viewUsers() {
   Choose a role to give its usual rights, then switch single rights on or off if needed.</p></div>
   <div class="ulist">${people.map(p => `<div class="card ucard ${p.active === false ? 'off' : ''}">
     <div class="row-between">${loginInfo(p) || '<span></span>'}<button class="btn small" data-setpw="${p.id}">Set password</button></div>
+    <div class="sigrow"><span class="muted small">E-signature</span><span class="sigbox" id="sig-${p.id}">${p.signature ? '' : '<span class="muted small">none yet</span>'}</span>
+      <label class="btn small"><input type="file" accept="image/*" data-sigup="${p.id}" hidden>${p.signature ? 'Replace' : 'Upload'} signature</label>
+      ${p.signature ? `<button class="link bad" data-sigdel="${p.id}">Remove</button>` : ''}</div>
     <div class="grid3"><label>Name<input data-u="${p.id}" data-k="full_name" value="${esc(p.full_name)}"></label>
       <label>Role<select data-u="${p.id}" data-k="role">${Object.entries(ROLE_LABEL).map(([k, v]) => `<option value="${k}" ${p.role === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
       <label class="chk inline"><input type="checkbox" data-u="${p.id}" data-k="active" ${p.active !== false ? 'checked' : ''}> Active (can sign in)</label></div>
@@ -1731,6 +1777,20 @@ async function viewUsers() {
     upd(id, { [el.dataset.k]: el.type === 'checkbox' ? el.checked : el.value });
   });
   $$('[data-reset]').forEach(b => b.onclick = () => upd(b.dataset.reset, { rights: null }));
+  // signatures
+  const sigUrls = await API.photoUrls(people.map(p => p.signature).filter(Boolean));
+  people.forEach(p => { if (p.signature) $('#sig-' + p.id).innerHTML = `<img src="${esc(sigUrls[p.signature] || '')}" alt="Signature of ${esc(p.full_name)}">`; });
+  $$('[data-sigup]').forEach(inp => inp.onchange = async () => {
+    const f = inp.files[0]; if (!f) return;
+    try { toast('Uploading signature…'); const blob = await shrinkPng(f, 600); const old = S.people[inp.dataset.sigup].signature;
+      const path = await API.uploadSignature(inp.dataset.sigup, blob); await upd(inp.dataset.sigup, { signature: path }); if (old && !DEMO) API.removePhoto(old); }
+    catch (er) { toast(errMsg(er), true); }
+  });
+  $$('[data-sigdel]').forEach(b => b.onclick = async () => { if (!await ask('Remove this signature?')) return; const old = S.people[b.dataset.sigdel].signature; await upd(b.dataset.sigdel, { signature: null }); if (old && !DEMO) API.removePhoto(old); });
+  // log of deleted test requests
+  const dels = await API.deletedRequests();
+  $('#app').insertAdjacentHTML('beforeend', `<section class="card"><h2>Deleted test requests</h2>${dels.length ? `<div class="scroll"><table class="dtable"><thead><tr><th>Report no.</th><th>Stage</th><th>Reference</th><th>Buyer</th><th>Status then</th><th>Reason</th><th>Deleted by</th><th>When</th></tr></thead><tbody>
+    ${dels.map(x => `<tr><td>${esc(x.report_no)}</td><td>${esc(STAGES[x.stage]?.label || x.stage)}</td><td>${esc(x.reference_no || '')}</td><td>${esc(x.buyer_name || '')}</td><td>${esc(STATUS[x.status]?.label || x.status)}</td><td style="white-space:normal">${esc(x.reason)}</td><td>${esc(who(x.deleted_by))}</td><td>${fmtDT(x.deleted_at)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No test requests have been deleted.</p>'}</section>`);
   if (S.profile.role === 'admin') {
     $('#app').insertAdjacentHTML('beforeend', `<section class="card danger"><h2>Clear data (administrator only)</h2>
       <p class="muted">Deletes for everyone and cannot be undone. Download the Excel files first if you want a copy (Samples → Excel, Specifications → Excel).</p>
@@ -2320,6 +2380,8 @@ const HELP = [
     ['Add users, roles and rights', 'Supabase → Authentication → Add user; then Menu → Users & rights → name, role, rights', '#/users', 'users'],
     ['Delete all test reports or all specifications', 'Administrator account only: Menu → Users & rights → Clear data (bottom) → type DELETE', '#/users', 'users'],
     ['How report numbers are made', 'NAE + year (26) + SR / PR / ES / EP / TS (request type) + day of the year (001–366) + number that day (001…), e.g. NAE26PR353001', '#/', ''],
+    ['Delete a test request', 'Test sheet → Delete request (bottom bar) → reason. Only before it is submitted for approval. The log is under Users & rights → Deleted test requests', '#/', 'delete_req'],
+    ['E-signatures', 'Administrator: Users & rights → each person → Upload signature (a photo or scan of the signature, ideally on white or transparent). It prints on the test report: Tested by (technician), Checked by (supervisor), Approved by (head)', '#/users', 'users'],
     ['My name, password, sign out', 'Computer: your name at the bottom left. Phone: More', '#/account', ''],
   ] },
 ];
@@ -2348,8 +2410,10 @@ function viewAccount() {
     ${can('users') ? `<a href="#/users">${ic('users')} Users & rights</a>` : ''}
     ${can('reports') ? `<a href="#/reports">${ic('chart')} Summary reports</a>` : ''}
   </div>
+  <div class="card"><h2>My e-signature</h2><div id="mysig" class="sigbox">${S.profile.signature ? '' : '<span class="muted">No signature yet – the administrator uploads it under Users &amp; rights.</span>'}</div></div>
   <div class="card"><h2>My rights</h2><div class="rights">${RIGHTS.map(([r, l]) => `<span class="rt-chip ${can(r) ? 'on' : ''}">${l}</span>`).join('')}</div></div>
   ${DEMO ? '<div class="card"><p class="muted small">Demo data: about 60 days of example samples were created so the reports have something to show.</p><button class="btn bad" id="wipe">Clear demo data</button></div>' : ''}`);
+  if (S.profile.signature) API.photoUrls([S.profile.signature]).then(u => { $('#mysig').innerHTML = `<img src="${esc(u[S.profile.signature] || '')}" alt="My signature">`; });
   $('#sv').onclick = async () => {
     try {
       const p = await API.updateProfile(S.profile.id, { full_name: $('#nm').value }); S.profile = S.people[p.id] = p;
