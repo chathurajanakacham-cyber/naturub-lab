@@ -92,6 +92,14 @@ function gradeLabel(g, dec) {
   return n % 1 ? `${n - 0.5}-${n + 0.5}` : String(n);
 }
 
+/* report number: NAE + YY + request letters + day of year + number that day (Egypt time) – same rule as the database */
+function cairoDay(dt) {
+  const [y, m, d] = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(dt)).split('-').map(Number);
+  return { key: `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`, yy: String(y).slice(2), doy: Math.round((Date.UTC(y, m - 1, d) - Date.UTC(y, 0, 0)) / 864e5) };
+}
+const makeReportNo = (stage, dt, n) => { const c = cairoDay(dt); return `NAE${c.yy}${STAGES[stage]?.code || 'XX'}${String(c.doy).padStart(3, '0')}${String(n).padStart(3, '0')}`; };
+const REPORT_NO_RE = /NAE\d{2}[A-Z]{2}\d{6}|NAE[^A-Za-z0-9]{0,3}LAB[^A-Za-z0-9]{0,3}\d{2}[^A-Za-z0-9]{0,3}\d{5}/;
+
 /* ---------------------- requirements & verdicts --------------------- */
 const widthTol = c => (c < 10 ? 0.5 : c < 50 ? 1.0 : 2.0);
 function effTol(req) {
@@ -318,6 +326,13 @@ function supaApi() {
     },
     async setUserPassword(id, password) { const { error } = await sb.rpc('admin_set_password', { p_user: id, p_password: password }); if (error) throw error; },
     async userLogins() { const { data, error } = await sb.rpc('user_logins'); if (error) return {}; return Object.fromEntries((data || []).map(r => [r.id, r])); },
+    async adminClear(what) {
+      // remove the stored photos first, then the records
+      const rows = what === 'reports' ? one(await sb.from('samples').select('photos')) : one(await sb.from('specifications').select('images'));
+      const paths = rows.flatMap(r => (what === 'reports' ? r.photos : (r.images || []).map(i => i.path)) || []).filter(Boolean);
+      for (let i = 0; i < paths.length; i += 100) await sb.storage.from('specimens').remove(paths.slice(i, i + 100));
+      const { data, error } = await sb.rpc('admin_clear', { p_what: what }); if (error) throw error; return data;
+    },
     async signOut() { await sb.auth.signOut(); },
     async resetPassword(email) { const { error } = await sb.auth.resetPasswordForEmail(email.trim(), { redirectTo: location.origin + location.pathname }); if (error) throw error; },
     async updatePassword(password) { const { error } = await sb.auth.updateUser({ password }); if (error) throw error; },
@@ -366,7 +381,7 @@ function supaApi() {
 }
 
 function demoApi() {
-  const KEY = 'naturub_lab_demo_v3';
+  const KEY = 'naturub_lab_demo_v4';
   let mem = null;
   const load = () => { if (mem) return mem; try { mem = JSON.parse(localStorage.getItem(KEY)); } catch (e) { /* blocked */ } return (mem = mem || { samples: [], results: {}, events: [], formats: {}, methods: {}, people: null, seq: 0 }); };
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(mem)); } catch (e) { /* blocked */ } };
@@ -397,8 +412,9 @@ function demoApi() {
     async listSamples(since) { return clone(load().samples).filter(s => !since || s.received_at >= since).sort((a, b) => b.received_at.localeCompare(a.received_at)); },
     async getSample(id) { const s = load().samples.find(x => x.id === id); if (!s) throw new Error('Not found'); return clone(s); },
     async createSample(o) {
-      const d = load(); d.seq++;
-      const s = Object.assign({ id: uid(), report_no: `NAE-LAB-${String(new Date().getFullYear()).slice(2)}-${String(d.seq).padStart(5, '0')}`,
+      const d = load(), now = new Date().toISOString(), day = cairoDay(now).key;
+      d.counters = d.counters || {}; d.counters[day] = (d.counters[day] || 0) + 1;
+      const s = Object.assign({ id: uid(), report_no: makeReportNo(o.stage, now, d.counters[day]),
         status: 'received', photos: [], params: {}, received_by: me?.id, received_at: new Date().toISOString() }, o);
       d.samples.push(s); save(); return clone(s);
     },
@@ -425,8 +441,13 @@ function demoApi() {
     subscribe() { return () => { }; },
     onAuth() { },
     async setUserPassword() { },
+    async adminClear(what) { const d = load(); let n;
+      if (what === 'reports') { n = d.samples.length; d.samples = []; d.results = {}; d.events = []; d.counters = {}; d.cleared = true; }
+      else { n = (d.specs || []).length; d.specs = []; }
+      save(); return n; },
     async userLogins() { return {}; },
     hasData() { return load().samples.length > 0; },
+    wasCleared() { return !!load().cleared; },
     seed() { seedDemo(load()); save(); },
   };
   return api;
@@ -468,7 +489,7 @@ function seedDemo(d) {
     const used = new Set();
     const sections = (STAGES[stage].extra ? [...f.sections.filter(x => ['WEIGHT', 'HAND'].includes(x.code)), METHODS.find(m => m.code === 'STRETCH_ASTM')] : f.sections).map(m => snapMethod(m, used));
     const s = {
-      id: uid(), report_no: `NAE-LAB-${String(rec.getFullYear()).slice(2)}-${String(++d.seq).padStart(5, '0')}`,
+      id: uid(), report_no: '',
       stage, sample_type: STAGES[stage].type, template_code: fmtCode, buyer_name: f.buyer || pick(['Decathlon', 'H&M', 'Inditex']), customer_name: STAGES[stage].extra ? null : pick(['Delta Garments', 'Nile Apparel', 'Ismailia Knit', 'Canal Textiles']),
       job_po: STAGES[stage].job === 'none' ? '' : 'PO-' + (4400 + i), reference_no: 'REF-' + (900 + i), machine_no: STAGES[stage].extra ? 'M-' + (1 + (i % 14)) : null, item_description: pick(items), color: '',
       priority: Math.random() < 0.15 ? 'Urgent' : 'Normal', due_date: null, notes: '', params: {}, photos: [],
@@ -496,6 +517,11 @@ function seedDemo(d) {
     d.samples.push(s); d.results[s.id] = res;
     d.events.push({ sample_id: s.id, action: 'Received', note: STAGES[stage].label, user_id: s.received_by, created_at: s.received_at });
   }
+  // report numbers in the order received, counting per day
+  d.counters = {};
+  [...d.samples].sort((x, y) => x.received_at.localeCompare(y.received_at)).forEach(s => {
+    if (s.report_no) return; const k = cairoDay(s.received_at).key; d.counters[k] = (d.counters[k] || 0) + 1; s.report_no = makeReportNo(s.stage, s.received_at, d.counters[k]);
+  });
 }
 function seedSpecs(d) {
   if (!d.yarns) d.yarns = window.LAB.YARN_SEED.map(y => ({ id: uid(), active: true, ...y }));
@@ -683,7 +709,7 @@ async function afterLogin() {
   S.people = Object.fromEntries(people.map(p => [p.id, p]));
   S.profile = S.people[S.user.id];
   if (!S.profile || S.profile.active === false) { await API.signOut(); S.user = null; viewLogin(); $('#lerr').textContent = 'Your account is not active. Ask the lab administrator.'; return; }
-  if (DEMO && !API.hasData()) API.seed();
+  if (DEMO && !API.hasData() && !API.wasCleared()) API.seed();
   await loadFormats();
   F.tab = can('approve') ? 'submitted' : 'open';
   shell(); router();
@@ -1649,6 +1675,20 @@ async function viewUsers() {
     upd(id, { [el.dataset.k]: el.type === 'checkbox' ? el.checked : el.value });
   });
   $$('[data-reset]').forEach(b => b.onclick = () => upd(b.dataset.reset, { rights: null }));
+  if (S.profile.role === 'admin') {
+    $('#app').insertAdjacentHTML('beforeend', `<section class="card danger"><h2>Clear data (administrator only)</h2>
+      <p class="muted">Deletes for everyone and cannot be undone. Download the Excel files first if you want a copy (Samples → Excel, Specifications → Excel).</p>
+      <div class="fbtns"><button class="btn bad" data-clear="reports">Delete all test reports</button><button class="btn bad" data-clear="specs">Delete all specifications</button></div>
+      <p class="muted small">Test reports: all samples, results, photos and history; report numbering starts again at 001. Specifications: all sheets and their images. Buyers, test methods, covered yarn references and users stay.</p></section>`);
+    $$('[data-clear]').forEach(b => b.onclick = async () => {
+      const what = b.dataset.clear, label = what === 'reports' ? 'ALL test reports' : 'ALL specifications';
+      const ok = await modal(`<h3>Delete ${label}?</h3><p>This cannot be undone. Type <b>DELETE</b> to confirm.</p><input id="cfm" autocomplete="off">`,
+        d => (d.querySelector('#cfm').value.trim() === 'DELETE' ? true : (d.querySelector('#cfm').focus(), undefined)));
+      if (!ok) return;
+      try { const n = await API.adminClear(what); toast(`${n} ${what === 'reports' ? 'test report' : 'specification'}${n === 1 ? '' : 's'} deleted`); }
+      catch (er) { toast(errMsg(er), true); }
+    });
+  }
   $$('[data-setpw]').forEach(b => b.onclick = async () => {
     const p = S.people[b.dataset.setpw];
     const pw = await modal(`<h3>Set a new password for ${esc(p.full_name)}</h3>
@@ -1912,7 +1952,7 @@ async function viewSpecEdit(id) {
         <label>Woven / Knitted<input data-d="construction" list="constr" value="${esc(d.construction)}"></label>
         <label>Gauge<input data-d="gauge" value="${esc(d.gauge)}"></label>
         <label>Date created<input type="date" data-d="date" value="${esc(d.date)}"></label>
-        <label>Sample request no.<input data-d="sampleReq" value="${esc(d.sampleReq || '')}" placeholder="e.g. NAE-LAB-26-00012"></label>
+        <label>Sample request no.<input data-d="sampleReq" value="${esc(d.sampleReq || '')}" placeholder="e.g. NAE26PR353001"></label>
       </div>
       <p class="muted small">PDF file name: <b id="sfn">${esc(specFileName(sp, d))}.pdf</b></p><datalist id="constr">${['Knitted', 'Woven', 'Jacquard', 'Crochet', 'Braided'].map(o => `<option value="${o}">`).join('')}</datalist>
     </section>
@@ -2049,7 +2089,8 @@ async function viewSpecEdit(id) {
     try {
       toast('Reading the report…');
       const { lines, items } = await readPdf(file), text = lines.join('\n');
-      const mno = text.match(/NAE[^A-Za-z0-9]{0,3}LAB[^A-Za-z0-9]{0,3}(\d{2})[^A-Za-z0-9]{0,3}(\d{5})/), no = mno ? `NAE-LAB-${mno[1]}-${mno[2]}` : null;
+      const mno = text.match(REPORT_NO_RE);
+      const no = !mno ? null : /LAB/.test(mno[0]) ? mno[0].replace(/^NAE\W*LAB\W*(\d{2})\W*(\d{5})$/, 'NAE-LAB-$1-$2') : mno[0];
       const hit = no && (await API.listSamples()).find(s => s.report_no === no);
       if (hit) return applyReport(await API.getSample(hit.id));
       // not in this system: read the printed values
@@ -2219,6 +2260,8 @@ const HELP = [
     ['Create a new test method', 'Menu → Test methods → + New test method (or Copy on an existing one) → name + standard → adjust → Save test method', '#/methods', 'formats'],
     ['Requirement “Text only”', 'In any test: Test details → Result type → Text only. PASS when the result matches the required text', '#/methods', 'formats'],
     ['Add users, roles and rights', 'Supabase → Authentication → Add user; then Menu → Users & rights → name, role, rights', '#/users', 'users'],
+    ['Delete all test reports or all specifications', 'Administrator account only: Menu → Users & rights → Clear data (bottom) → type DELETE', '#/users', 'users'],
+    ['How report numbers are made', 'NAE + year (26) + SR / PR / ES / EP / TS (request type) + day of the year (001–366) + number that day (001…), e.g. NAE26PR353001', '#/', ''],
     ['My name, password, sign out', 'Computer: your name at the bottom left. Phone: More', '#/account', ''],
   ] },
 ];
@@ -2257,7 +2300,7 @@ function viewAccount() {
     } catch (er) { toast(errMsg(er), true); }
   };
   $('#out').onclick = async () => { await API.signOut(); S.user = null; location.hash = '#/'; viewLogin(); };
-  $('#wipe') && ($('#wipe').onclick = async () => { if (await ask('Delete all demo data? Fresh example data is created at the next sign-in.')) { try { localStorage.removeItem('naturub_lab_demo_v3'); } catch (e) { /* ignore */ } location.reload(); } });
+  $('#wipe') && ($('#wipe').onclick = async () => { if (await ask('Delete all demo data? Fresh example data is created at the next sign-in.')) { try { localStorage.removeItem('naturub_lab_demo_v4'); } catch (e) { /* ignore */ } location.reload(); } });
 }
 
 /* ------------------------------ start ------------------------------ */

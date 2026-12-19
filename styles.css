@@ -425,3 +425,5 @@ h1 { font-size: 1.6rem; }
 .spdate { font-size: 10.5px; }
 .spfoot { color: #d00; font-size: 10.5px; margin-top: 1.4rem; }
 @media print { .specsheet { padding: 0; max-width: none; } }
+.card.danger { border-color: #f3c3be; background: #fffafa; }
+.card.danger h2 { color: var(--bad); }

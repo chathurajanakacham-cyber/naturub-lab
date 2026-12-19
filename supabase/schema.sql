@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 6
+--  Supabase database schema  –  version 8
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -189,12 +189,36 @@ create index if not exists samples_status_idx on public.samples(status);
 create index if not exists samples_stage_idx  on public.samples(stage);
 create index if not exists samples_recv_idx   on public.samples(received_at desc);
 
+-- Report number:  NAE + year (26) + request letters + day of the year (001–366) + number that day (001…)
+--   e.g. NAE26PR353001 = 1st Production Request received on 19 December 2026 (Egypt time)
+--   SR Sample Room · PR Production Request · ES Extra Duty – Sample · EP Extra Duty – Production · TS Tape Setting
+create table if not exists public.report_counters (
+  day   date primary key,
+  last  integer not null default 0
+);
+alter table public.report_counters enable row level security;   -- only the trigger below uses it
+
+create or replace function public.next_report_no(p_stage text)
+returns text language plpgsql security definer set search_path = public as $$
+declare
+  d   date := (now() at time zone 'Africa/Cairo')::date;
+  n   integer;
+  ltr text := case p_stage
+    when 'sample_room' then 'SR' when 'production' then 'PR'
+    when 'extra_duty_sample' then 'ES' when 'extra_duty_production' then 'EP'
+    when 'tape_setting' then 'TS' else 'XX' end;
+begin
+  insert into public.report_counters as c (day, last) values (d, 1)
+  on conflict (day) do update set last = c.last + 1
+  returning c.last into n;
+  return 'NAE' || to_char(d, 'YY') || ltr || to_char(d, 'DDD') || lpad(n::text, 3, '0');
+end $$;
+
 create or replace function public.samples_before_insert()
 returns trigger language plpgsql as $$
 begin
   if new.report_no is null or new.report_no = '' then
-    new.report_no := 'NAE-LAB-' || to_char(now(),'YY') || '-' ||
-                     lpad(nextval('public.report_seq')::text, 5, '0');
+    new.report_no := public.next_report_no(new.stage);
   end if;
   new.received_by := coalesce(new.received_by, auth.uid());
   return new;
@@ -434,6 +458,29 @@ create policy "specs write" on public.specifications for all to authenticated us
 drop policy if exists "specimens upload" on storage.objects;
 create policy "specimens upload" on storage.objects for insert to authenticated
   with check (bucket_id = 'specimens' and (public.has_right('enter') or public.has_right('specs')));
+
+-- ---------- 11. Administrator: clear all test reports or all specifications ----------
+create or replace function public.admin_clear(p_what text)
+returns integer language plpgsql security definer set search_path = public as $$
+declare n integer := 0;
+begin
+  if not public.has_role(array['admin']) then
+    raise exception 'Only the administrator account can clear data';
+  end if;
+  if p_what = 'reports' then
+    delete from public.samples where true;          -- results and history go with them
+    get diagnostics n = row_count;
+    delete from public.report_counters where true;  -- numbering starts again at 001
+  elsif p_what = 'specs' then
+    delete from public.specifications where true;
+    get diagnostics n = row_count;
+  else
+    raise exception 'Unknown choice: %', p_what;
+  end if;
+  return n;
+end $$;
+revoke all on function public.admin_clear(text) from public, anon;
+grant execute on function public.admin_clear(text) to authenticated;
 
 -- =====================================================================
 --  AFTER you create your first user (Authentication > Users > Add user),
