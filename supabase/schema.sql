@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 8
+--  Supabase database schema  –  version 9
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -175,15 +175,16 @@ alter table public.samples add column if not exists summary jsonb;   -- counts +
 
 alter table public.samples add column if not exists machine_no text;           -- extra duty
 
--- Job & Reference numbers are required for Production, both Extra duty stages
--- and Tape setting; Extra duty also needs the Machine number.
+-- Required numbers per stage:
+--   Production Request, Extra Duty – Production: Job + Reference
+--   Extra Duty – Sample: Reference          Tape Setting: Job + Reference + Machine
 alter table public.samples drop constraint if exists samples_job_ref_required;
 alter table public.samples add constraint samples_job_ref_required check (
-  stage not in ('production','extra_duty_sample','extra_duty_production','tape_setting')
-  or (coalesce(job_po,'') <> '' and coalesce(reference_no,'') <> '')) not valid;
+  (stage not in ('production','extra_duty_production','tape_setting') or (coalesce(job_po,'') <> '' and coalesce(reference_no,'') <> ''))
+  and (stage <> 'extra_duty_sample' or coalesce(reference_no,'') <> '')) not valid;
 alter table public.samples drop constraint if exists samples_machine_required;
 alter table public.samples add constraint samples_machine_required check (
-  stage not in ('extra_duty_sample','extra_duty_production') or coalesce(machine_no,'') <> '') not valid;
+  stage <> 'tape_setting' or coalesce(machine_no,'') <> '') not valid;
 
 create index if not exists samples_status_idx on public.samples(status);
 create index if not exists samples_stage_idx  on public.samples(stage);

@@ -212,6 +212,38 @@ function defaultReq(kind) {
     min: { min: null }, max: { max: null }, grade: { min: '4' }, stain: { min: '4' } }[kind] || {};
 }
 
+/* ---- claims from a specification with the same reference no. and buyer ---- */
+const normTxt = s => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+async function findSpec(ref, buyer) {
+  if (!normTxt(ref)) return null;
+  const all = await API.specs().catch(() => []);
+  const hits = all.filter(sp => normTxt(sp.ref_no) === normTxt(ref) && (!normTxt(buyer) || !normTxt(sp.buyer) || normTxt(sp.buyer) === normTxt(buyer)));
+  hits.sort((a, b) => (b.status === 'Issued') - (a.status === 'Issued') || String(b.updated_at).localeCompare(String(a.updated_at)));
+  return hits[0] || null;
+}
+const pctIn = name => { const m = /(\d+(?:\.\d+)?)\s*%/.exec(name || ''); return m ? +m[1] : null; };
+/* reqOf(test) gives the requirement object to fill; returns what was filled */
+function applySpecClaims(sections, spec, reqOf) {
+  const d = specData(spec.data), got = new Set(), touched = [];
+  const setClaim = (t, v, what) => { if (num(v) === null || t.kind !== 'claim') return; const r = reqOf(t); if (!r) return; r.claim = num(v); got.add(what); touched.push(t.id); };
+  sections.forEach(sec => {
+    const code = sec.code || '';
+    if (code === 'WEIGHT') sec.tests.forEach(t => setClaim(t, d.weight.nominal, 'weight'));
+    if (code === 'WIDTH') sec.tests.forEach(t => setClaim(t, d.width.nominal, 'width'));
+    if (sec.cat === 'ELONGATION & MODULUS' || sec.cat === 'STRETCHABILITY' || /^(STRETCH|TAPE)/.test(code)) {
+      const sl = d.stretch?.lines || [], smod = sl.filter(l => /modulus/i.test(l.name)), sext = sl.find(l => /extension|stretch/i.test(l.name));
+      sec.tests.forEach(t => {
+        if (/extension|stretch/i.test(t.name)) setClaim(t, sext?.nominal, 'stretch');
+        else if (/modulus/i.test(t.name)) {
+          const p = pctIn(t.name), m = p !== null ? smod.find(l => pctIn(l.name) === p) : (smod.length === 1 ? smod[0] : null);
+          setClaim(t, m?.nominal, 'modulus');
+        }
+      });
+    }
+  });
+  return { fields: [...got], touched };
+}
+
 /* copy a test method into a sample or buyer: unique ids inside it */
 function snapMethod(m, used, keepRowIds) {
   const sec = clone(m); delete sec.builtin; delete sec.custom; delete sec.active;
@@ -491,7 +523,7 @@ function seedDemo(d) {
     const s = {
       id: uid(), report_no: '',
       stage, sample_type: STAGES[stage].type, template_code: fmtCode, buyer_name: f.buyer || pick(['Decathlon', 'H&M', 'Inditex']), customer_name: STAGES[stage].extra ? null : pick(['Delta Garments', 'Nile Apparel', 'Ismailia Knit', 'Canal Textiles']),
-      job_po: STAGES[stage].job === 'none' ? '' : 'PO-' + (4400 + i), reference_no: 'REF-' + (900 + i), machine_no: STAGES[stage].extra ? 'M-' + (1 + (i % 14)) : null, item_description: pick(items), color: '',
+      job_po: STAGES[stage].job === 'none' ? '' : 'PO-' + (4400 + i), reference_no: 'REF-' + (900 + i), machine_no: STAGES[stage].machine ? 'M-' + (1 + (i % 14)) : null, item_description: pick(items), color: '',
       priority: Math.random() < 0.15 ? 'Urgent' : 'Normal', due_date: null, notes: '', params: {}, photos: [],
       tests: { sections, testedBy: f.testedBy, gradeDecimal: !!f.gradeDecimal, style: f.style || '', formatLabel: f.label },
       received_by: pick(ppl), received_at: rec.toISOString(), status: 'received',
@@ -815,8 +847,8 @@ function viewReceive() {
         <label id="fmtwrap">Buyer<select name="template_code">${fmts.map(f => `<option value="${esc(f.code)}">${esc(f.label)}</option>`).join('')}</select></label>
         <label>Buyer name<input name="buyer_name"></label>
         <label id="custwrap">Customer name<input name="customer_name"></label>
-        <label id="jobwrap">Job / PO number <em class="reqstar jr">*</em><input name="job_po"></label>
-        <label id="refwrap">Reference / Format no. <em class="reqstar jr">*</em><input name="reference_no"></label>
+        <label id="jobwrap">Job / PO number <em class="reqstar" id="jobstar">*</em><input name="job_po"></label>
+        <label id="refwrap">Reference / Format no. <em class="reqstar" id="refstar">*</em><input name="reference_no"></label>
         <label id="machwrap">Machine number <em class="reqstar">*</em><input name="machine_no" placeholder="e.g. M-12"></label>
         <label class="span2">Item description<input name="item_description" required placeholder="e.g. 25 mm knitted elastic, black"></label>
         <label>Color<input name="color"></label>
@@ -878,11 +910,10 @@ function viewReceive() {
     $('#fmtwrap').hidden = !!st.tape;
     if (st.tape) f.buyer_name.value = '';
     $('#jobwrap').hidden = st.job === 'none';
-    const req = st.job === 'required';
-    f.job_po.required = f.reference_no.required = req;
-    $$('em.reqstar.jr', f).forEach(e => (e.hidden = !req));
+    f.job_po.required = st.job === 'required'; $('#jobstar').hidden = st.job !== 'required';
+    f.reference_no.required = st.ref === 'required'; $('#refstar').hidden = st.ref !== 'required';
     $('#custwrap').hidden = !!st.extra;
-    $('#machwrap').hidden = !st.extra; f.machine_no.required = !!st.extra;
+    $('#machwrap').hidden = !st.machine; f.machine_no.required = !!st.machine;
     drawTests();
   };
   const upd = () => { const n = $$('input[name=t]:checked, input[name=x]:checked, input[name=tp]:checked, input[name=sr]:checked:not([value=""]), .mchk.fixed input', f).length; $('#tcount').textContent = n + ' method' + (n === 1 ? '' : 's') + ' selected'; };
@@ -901,6 +932,9 @@ function viewReceive() {
       : [...fd.getAll('t').map(i => t.sections[+i]), ...fd.getAll('x').map(c => S.methods[c])];
     if (!chosen.length) return toast('Select at least one test method', true);
     const used = new Set(), sections = chosen.map(m => snapMethod(m, used));
+    let specApplied = null;
+    const spec = await findSpec(fd.get('reference_no'), fd.get('buyer_name'));
+    if (spec) { const r = applySpecClaims(sections, spec, t => (t.req = t.req || {})); if (r.fields.length) specApplied = { id: spec.id, ref_no: spec.ref_no, buyer: spec.buyer || '', status: spec.status, fields: r.fields }; }
     const params = {};
     sections.forEach(s => (s.params || []).forEach(p => { if (p.def) (params[s.id] = params[s.id] || {})[p.key] = p.def; }));
     const btn = f.querySelector('button.primary'); btn.disabled = true;
@@ -908,13 +942,13 @@ function viewReceive() {
       const s = await API.createSample({
         stage, sample_type: fd.get('sample_type'), template_code: t.code,
         buyer_name: fd.get('buyer_name'), customer_name: st.extra ? null : fd.get('customer_name'), job_po: st.job === 'none' ? null : fd.get('job_po'),
-        ...(st.extra ? { machine_no: fd.get('machine_no') } : {}),
+        ...(st.machine ? { machine_no: fd.get('machine_no') } : {}),
         reference_no: fd.get('reference_no'), item_description: fd.get('item_description'), color: fd.get('color'),
         priority: fd.get('priority'), due_date: fd.get('due_date') || null, notes: fd.get('notes'),
-        tests: { sections, testedBy: t.testedBy, gradeDecimal: !!t.gradeDecimal, style: t.style || '', formatLabel: t.label }, params,
+        tests: { sections, testedBy: t.testedBy, gradeDecimal: !!t.gradeDecimal, style: t.style || '', formatLabel: t.label, specApplied }, params,
       });
-      await API.addEvent(s.id, 'Received', st.label);
-      toast('Sample ' + s.report_no + ' received');
+      await API.addEvent(s.id, 'Received', st.label + (specApplied ? ` · claims from specification ${specApplied.ref_no}` : ''));
+      toast('Sample ' + s.report_no + ' received' + (specApplied ? ` – claims (${specApplied.fields.join(', ')}) taken from specification ${specApplied.ref_no}` : ''));
       location.hash = '#/s/' + s.id;
     } catch (er) { toast(errMsg(er), true); btn.disabled = false; }
   };
@@ -950,7 +984,7 @@ async function viewSample(id) {
   const testRow = t => {
     const r = R[t.id], fv = finalVerdict(r), hasReq = !['eval', 'data'].includes(t.kind);
     return `<div class="trow" id="row-${t.id}">
-      <div class="thead"><div><b id="nm-${t.id}">${esc(t.name)}</b> <small id="mt-${t.id}">[${esc(t.method)}]${t.unit ? ' (' + esc(t.unit) + ')' : ''}</small></div>
+      <div class="thead"><div><b id="nm-${t.id}">${esc(t.name)}</b>${editable ? ` <button type="button" class="iconbtn" data-act="rename" data-t="${t.id}" title="Rename this test" aria-label="Rename ${esc(t.name)}">✎</button>` : ''} <small id="mt-${t.id}">[${esc(t.method)}]${t.unit ? ' (' + esc(t.unit) + ')' : ''}</small></div>
         <span class="v ${fv ? 'v-' + fv : 'v-none'}" id="vd-${t.id}">${fv || '—'}</span></div>
       <div class="req"><span class="muted">Requirement</span> <span id="rq-${t.id}">${esc(reqText(t, r.req, dec))}</span>
         ${editReq ? `<button type="button" class="link" data-act="edit" data-t="${t.id}">Edit</button><button type="button" class="link bad" data-act="remove" data-t="${t.id}">Remove</button>` : ''}</div>
@@ -989,7 +1023,7 @@ async function viewSample(id) {
     <div class="chips"><span class="chip stage-${s.stage}">${esc(STAGES[s.stage].label)}</span><span class="chip">${esc(s.sample_type)}</span>
       ${s.priority === 'Urgent' ? '<span class="chip urgent">Urgent</span>' : ''}${s.overall ? `<span class="v v-${s.overall}">${s.overall}</span>` : ''}</div>
     <dl class="info">
-      <dt>Buyer</dt><dd>${esc(s.buyer_name)}</dd>${STAGES[s.stage].extra ? `<dt>Machine no.</dt><dd>${esc(s.machine_no)}</dd>` : `<dt>Customer</dt><dd>${esc(s.customer_name)}</dd>`}
+      <dt>Buyer</dt><dd>${esc(s.buyer_name)}</dd>${STAGES[s.stage].extra ? '' : `<dt>Customer</dt><dd>${esc(s.customer_name)}</dd>`}${STAGES[s.stage].machine || s.machine_no ? `<dt>Machine no.</dt><dd>${esc(s.machine_no)}</dd>` : ''}
       ${s.job_po || STAGES[s.stage].job !== 'none' ? `<dt>Job / PO</dt><dd>${esc(s.job_po)}</dd>` : ''}<dt>Reference</dt><dd>${esc(s.reference_no)}</dd>
       <dt>Item</dt><dd>${esc(s.item_description)}</dd><dt>Color</dt><dd>${esc(s.color)}</dd>
       <dt>Received</dt><dd>${fmtDT(s.received_at)} ${who(s.received_by) ? '· ' + esc(who(s.received_by)) : ''}</dd>
@@ -997,6 +1031,8 @@ async function viewSample(id) {
     </dl>
     ${s.notes ? `<p class="note">${esc(s.notes)}</p>` : ''}
     ${s.status === 'returned' && s.return_note ? `<div class="alert">Returned by Head of Lab: ${esc(s.return_note)}</div>` : ''}
+    <div class="specbar">${s.tests.specApplied ? `${ic('ruler')} <span>Claims (${esc(s.tests.specApplied.fields.join(', '))}) from specification <a href="#/specp/${esc(s.tests.specApplied.id)}"><b>${esc(s.tests.specApplied.ref_no)}</b></a>${s.tests.specApplied.buyer ? ' · ' + esc(s.tests.specApplied.buyer) : ''} (${esc(s.tests.specApplied.status)})</span>` : `<span class="muted">${ic('ruler')} No specification linked</span>`}
+      ${editable ? '<button type="button" class="btn small" data-act="specclaims">Take claims from specification</button>' : ''}</div>
     <div class="progress"><div id="pbar"></div></div><div class="muted small" id="ptext"></div>
   </div>
   <div id="secs">${s.tests.sections.map(secHtml).join('')}</div>
@@ -1132,6 +1168,26 @@ async function viewSample(id) {
     const act = b.dataset.act, tid = b.dataset.t, secId = b.dataset.sec;
     const sec = secId && s.tests.sections.find(x => x.id === secId);
     if (act === 'edit') $('#re-' + tid).classList.toggle('open');
+    if (act === 'rename') {
+      const { t } = findRow(tid);
+      const nn = await modal(`<h3>Rename this test</h3><p class="muted small">For example Modulus at 30% → Modulus at 20%. The requirement and result stay.</p><label>Test name<input id="rnm" value="${esc(t.name)}"></label>`,
+        d => { const v = d.querySelector('#rnm').value.trim(); return v || undefined; });
+      if (!nn || nn === t.name) return;
+      const old = t.name; t.name = nn;
+      $('#nm-' + tid).textContent = nn; const dn = $(`#re-${tid} [data-d=name]`); if (dn) dn.value = nn;
+      try { await API.updateSample(id, { tests: s.tests }); await API.addEvent(id, 'Test renamed', `${old} → ${nn}`); toast('Renamed'); } catch (er) { toast(errMsg(er), true); }
+    }
+    if (act === 'specclaims') {
+      const spec = await findSpec(s.reference_no, s.buyer_name);
+      if (!spec) { toast(`No specification with reference no. “${s.reference_no || '—'}”${s.buyer_name ? ' and buyer “' + s.buyer_name + '”' : ''}`, true); return; }
+      const r = applySpecClaims(s.tests.sections, spec, t => { const rr = R[t.id]; if (!rr) return null; rr.req = { ...rr.req }; return rr.req; });
+      if (!r.fields.length) { toast(`Specification ${spec.ref_no} has no claims for these tests`, true); return; }
+      s.tests.specApplied = { id: spec.id, ref_no: spec.ref_no, buyer: spec.buyer || '', status: spec.status, fields: r.fields };
+      r.touched.forEach(tid2 => { const { t: tt } = findRow(tid2); R[tid2].verdict = evaluate(tt, R[tid2].req, R[tid2].value); });
+      await Promise.all(r.touched.map(tid2 => doSave(tid2)));
+      await API.updateSample(id, { tests: s.tests }); await API.addEvent(id, 'Claims from specification', spec.ref_no + ' – ' + r.fields.join(', '));
+      toast(`Claims (${r.fields.join(', ')}) taken from specification ${spec.ref_no}`); viewSample(id);
+    }
     if (act === 'secedit') $('#se-' + secId).classList.toggle('open');
     if (act === 'remove') {
       const { sec: sc, i, t } = findRow(tid);
@@ -1245,7 +1301,7 @@ async function viewReport(id) {
       <div class="stamp s-${ov || 'none'}"><small>Overall result</small><b>${ov || 'PENDING'}</b></div></div>
     <div class="rinfo">
       ${[['Report number', s.report_no], ['Date checked', fmtDate(s.tested_at || s.received_at)], ['Stage', STAGES[s.stage].label], ['Sample / Production', s.sample_type],
-         ...(job ? [['Job / PO number', s.job_po]] : []), ['Reference / Format no.', s.reference_no], ['Buyer', s.buyer_name], ...(STAGES[s.stage].extra ? [['Machine number', s.machine_no]] : [['Customer', s.customer_name]]),
+         ...(job ? [['Job / PO number', s.job_po]] : []), ['Reference / Format no.', s.reference_no], ['Buyer', s.buyer_name], ...(STAGES[s.stage].extra ? [] : [['Customer', s.customer_name]]), ...(STAGES[s.stage].machine || s.machine_no ? [['Machine number', s.machine_no]] : []),
          ['Item description', s.item_description + (s.color ? ' – ' + s.color : '')], ['Received', fmtDate(s.received_at)]]
         .map(([k, v]) => `<div><span>${esc(k)}</span><b>${esc(v || '—')}</b></div>`).join('')}
     </div>
@@ -2219,8 +2275,10 @@ async function viewSpecPrint(id) {
 const HELP = [
   { group: 'Daily work', items: [
     ['Receive a new sample', 'Menu → Receive sample → 1 Received from (stage) → 2 Sample details → 3 Test methods → Save & start testing', '#/new', 'receive'],
-    ['Extra duty request', 'Receive sample → choose Extra Duty – Sample / Production → Job, Reference and Machine number are required → Weight per meter and Hand stretch are added → choose ASTM D4964, ISO 20932 or LTD 06 for stretch & recovery', '#/new', 'receive'],
-    ['Tape setting request', 'Receive sample → Tape Setting → choose ASTM D4964 (±5% of claim) or ISO 20932 (±10 from claim)', '#/new', 'receive'],
+    ['Extra duty request', 'Receive sample → Extra Duty – Sample (Reference no. required) or Extra Duty – Production (Job and Reference no. required) → Weight per meter and Hand stretch are added → choose ASTM D4964, ISO 20932 or LTD 06 for stretch & recovery', '#/new', 'receive'],
+    ['Tape setting request', 'Receive sample → Tape Setting → Job, Reference and Machine number required → choose ASTM D4964 (±5% of claim) or ISO 20932 (±10 from claim)', '#/new', 'receive'],
+    ['Claims taken from a specification', 'When the Reference no. and buyer match a specification, the claim weight, width, stretch and modulus are filled in by themselves. On the test sheet: “Take claims from specification”', '#/specs', ''],
+    ['Rename a test (e.g. Modulus at 30% → 20%)', 'Test sheet → the pencil ✎ next to the test name', '#/', 'enter'],
     ['Find a sample', 'Samples → search box (report no., PO, reference, machine no., item, buyer)', '#/', ''],
     ['See samples by stage or status', 'Samples → coloured stage tiles, and the tabs Open / Awaiting approval / Approved / All', '#/', ''],
   ] },

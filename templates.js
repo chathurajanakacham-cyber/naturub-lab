@@ -217,11 +217,11 @@
   ];
 
   const STAGES = {
-    sample_room: { code: 'SR', label: 'Sample Room', type: 'Sample', job: 'none' },
-    production: { code: 'PR', label: 'Production Request', type: 'Production', job: 'required' },
-    extra_duty_sample: { code: 'ES', label: 'Extra Duty – Sample', type: 'Sample', job: 'required', extra: true },
-    extra_duty_production: { code: 'EP', label: 'Extra Duty – Production', type: 'Production', job: 'required', extra: true },
-    tape_setting: { code: 'TS', label: 'Tape Setting', type: 'Production', job: 'required', tape: true },
+    sample_room: { code: 'SR', label: 'Sample Room', type: 'Sample', job: 'none', ref: 'optional' },
+    production: { code: 'PR', label: 'Production Request', type: 'Production', job: 'required', ref: 'required' },
+    extra_duty_sample: { code: 'ES', label: 'Extra Duty – Sample', type: 'Sample', job: 'none', ref: 'required', extra: true },
+    extra_duty_production: { code: 'EP', label: 'Extra Duty – Production', type: 'Production', job: 'required', ref: 'required', extra: true },
+    tape_setting: { code: 'TS', label: 'Tape Setting', type: 'Production', job: 'required', ref: 'required', machine: true, tape: true },
   };
   const CATS = [PHY, ELO, DIM, CF, TAPE];
   // extra duty: these are always tested, and one stretch method is chosen
