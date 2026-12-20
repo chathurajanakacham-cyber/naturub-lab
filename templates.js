@@ -1,5 +1,5 @@
 /* =====================================================================
-   TEST METHODS and BUYER FORMATS (built-in)                version 4
+   TEST METHODS and BUYER FORMATS (built-in)                version 5
 
    A TEST METHOD is one test as it is requested, e.g. "CF to Washing
    [ISO 105-C06]" – it holds all its result lines (color change AND
@@ -24,6 +24,8 @@
              hand   – hand stretch: from (default 10 cm) – stretched to;
                       the stretched length must be claim ± tolerance (2.0 cm)
              text   – text result; PASS when it matches the required text
+             fiber  – fiber composition: claim % per fiber; single fiber ± tol (0.0%),
+                      blended fibers ± tol (3.0%)
              data   – reported as DATA only
      req     default requirement (blank = filled in on the test sheet)
    ===================================================================== */
@@ -34,7 +36,7 @@
   const M = (code, cat, title, method, tests, params = [], extra = {}) => Object.assign({ code, cat, title, method, params, tests }, extra);
   const claim = (tol, tolType = '%') => ({ claim: null, tol, tolType });
 
-  const PHY = 'PHYSICAL', ELO = 'ELONGATION & MODULUS', DIM = 'DIMENSIONAL STABILITY & APPEARANCE', CF = 'COLOR FASTNESS', TAPE = 'STRETCHABILITY';
+  const PHY = 'PHYSICAL', ELO = 'ELONGATION & MODULUS', DIM = 'DIMENSIONAL STABILITY & APPEARANCE', CF = 'COLOR FASTNESS', TAPE = 'STRETCHABILITY', FIB = 'FIBER CONTENT';
   const LOAD = u => ({ key: 'load', label: 'Load (' + u + ')' });
   const WASHP = (washes = '1', tumble = 'Low') => [{ key: 'machine_wash', label: 'Machine wash', def: 'Warm' }, { key: 'washes', label: 'Washes', def: washes },
     { key: 'tumble', label: 'Tumble dry', def: tumble }, { key: 'load', label: 'Load (lbs)' }];
@@ -63,12 +65,12 @@
     ], [LOAD('lbs')]),
 
     M('LAUNDER_AATCC135', DIM, 'Home Laundering', 'AATCC 135', [
-      L('shrink', 'Dimensional Stability – Shrinkage', '%', 'range', { min: -5, max: 3 }),
+      L('shrink', 'Dimensional Stability – Shrinkage', '%', 'range', { min: -5, max: 5 }),
       L('gen', 'Appearance – General appearance', '', 'eval'), L('cc', 'Appearance – Color change', '', 'grade', { min: '4' }),
       L('self', 'Appearance – Self-staining', '', 'grade', { min: '4-5' }), L('pill', 'Appearance – Pilling', '', 'grade', { min: '3-4' }),
     ], WASHP('3', '3')),
     M('LAUNDER_ISO6330', DIM, 'Dimensional Stability', 'BS EN ISO 6330', [
-      L('shrink', 'Shrinkage', '%', 'range', { min: -3, max: 3 }),
+      L('shrink', 'Shrinkage', '%', 'range', { min: -5, max: 5 }),
       L('gen', 'Appearance – General appearance', '', 'eval'), L('cc', 'Appearance – Color change', '', 'grade', { min: '4' }), L('pill', 'Appearance – Pilling', '', 'grade', { min: '4' }),
     ], [{ key: 'machine_wash', label: 'Machine wash', def: 'Warm' }, { key: 'washes', label: 'Washes', def: '1' }, { key: 'dry', label: 'Dry', def: '1' }, { key: 'tumble', label: 'Tumble dry', def: 'Low' }]),
     M('APPEAR_AATCC143', DIM, 'Appearance after care', 'AATCC 143 / ISO 15487', [
@@ -86,6 +88,8 @@
       L('kcc', 'Alkaline – Color change', '', 'grade', { min: '4' }), L('kst', 'Alkaline – Staining', '', 'stain', { min: '3-4' }),
     ]),
     M('PERSP_AATCC15', CF, 'CF to Perspiration', 'AATCC 15', [L('cc', 'Color change', '', 'grade', { min: '4' }), L('st', 'Staining', '', 'stain', { min: '3-4' })]),
+    M('FIBER_AATCC20A', FIB, 'Fiber Analysis: Quantitative', 'AATCC TM20A (Mechanical Separation)',
+      [L('fib', 'Fiber composition', '%', 'fiber', { claim: [], single: 0, blend: 3 })]),
     M('PHENOLIC_ISOX18', CF, 'CF to Phenolic Yellowing', 'ISO 105-X18', [L('st', 'Staining (yellowing)', '', 'grade', { min: '4' })]),
 
     // Tape setting: stretchability only, tolerance fixed for every buyer
@@ -119,7 +123,7 @@
     sections: [
       ...physical({ picks: { set: { picks: { unit: 'count per inch' } } } }),
       use('STRETCH_ASTM'),
-      use('LAUNDER_AATCC135'),
+      use('LAUNDER_AATCC135', { req: { shrink: { min: -5, max: 3 } } }),   // USA buyer requirement
       use('CROCK_AATCC8', { req: { dry: { min: '3-4' }, wet: { min: '2-3' } }, add: pvh ? [L('app', 'Appearance', '', 'eval', {}, { note: 'Symbols and writing must be legible' })] : [] }),
       use('WASH_AATCC61', { method: 'AATCC 61-2A Mod.', req: { st: { min: '4' } }, add: [L('app', 'Appearance', '', 'eval', {}, { note: 'No puckering/hardening of edges; no fraying; writing legible' })] }),
       use('WATER_AATCC107'),
@@ -146,7 +150,7 @@
     },
     PENTI: {
       label: 'Penti', buyer: 'Penti', testedBy: 'Laboratory Supervisor',
-      sections: [...physical({ weight: {} }), use('STRETCH_ISO'), use('LAUNDER_ISO6330', { drop: ['gen', 'cc', 'pill'] }), ...iso()],
+      sections: [...physical({ weight: {} }), use('STRETCH_ISO'), use('LAUNDER_ISO6330', { drop: ['gen', 'cc', 'pill'], req: { shrink: { min: -3, max: 3 } } }), ...iso()],
     },
     VS: {
       label: "Victoria's Secret", buyer: "Victoria's Secret", testedBy: 'Laboratory Supervisor', gradeDecimal: true,
@@ -211,19 +215,19 @@
       { label: 'Other appearance item…', ask: 'Name of the appearance item?', row: { name: 'Appearance – {n}', unit: '', kind: 'eval', req: {} } },
     ] },
     { group: 'Shrinkage', items: [
-      { label: 'Shrinkage after … washes', ask: 'After how many washes?', row: { name: 'Dimensional Stability – {n} washes, Shrinkage', unit: '%', kind: 'range', req: { min: -5, max: 3 } } },
-      { label: 'Length shrinkage', row: { name: 'Shrinkage – Length', unit: '%', kind: 'range', req: { min: -5, max: 3 } } },
+      { label: 'Shrinkage after … washes', ask: 'After how many washes?', row: { name: 'Dimensional Stability – {n} washes, Shrinkage', unit: '%', kind: 'range', req: { min: -5, max: 5 } } },
+      { label: 'Length shrinkage', row: { name: 'Shrinkage – Length', unit: '%', kind: 'range', req: { min: -5, max: 5 } } },
     ] },
   ];
 
   const STAGES = {
-    sample_room: { code: 'SR', label: 'Sample Room', type: 'Sample', job: 'none', ref: 'optional' },
+    sample_room: { code: 'SR', label: 'Sample Room', type: 'Sample', job: 'none', ref: 'optional', sreq: true },
     production: { code: 'PR', label: 'Production Request', type: 'Production', job: 'required', ref: 'required' },
     extra_duty_sample: { code: 'ES', label: 'Extra Duty – Sample', type: 'Sample', job: 'none', ref: 'required', extra: true },
     extra_duty_production: { code: 'EP', label: 'Extra Duty – Production', type: 'Production', job: 'required', ref: 'required', extra: true },
     tape_setting: { code: 'TS', label: 'Tape Setting', type: 'Production', job: 'required', ref: 'required', machine: true, tape: true },
   };
-  const CATS = [PHY, ELO, DIM, CF, TAPE];
+  const CATS = [PHY, ELO, DIM, CF, FIB, TAPE];
   // extra duty: these are always tested, and one stretch method is chosen
   const EXTRA = { mandatory: ['WEIGHT', 'HAND'], stretch: ['STRETCH_ASTM', 'STRETCH_ISO', 'STRETCH_LTD06'] };
   const GRADES = ['1', '1-2', '2', '2-3', '3', '3-4', '4', '4-5', '5'];

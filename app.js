@@ -32,7 +32,7 @@ const KINDS = {
   claim: 'Claim ± tolerance', range: 'Min – Max range', min: 'Minimum value', max: 'Maximum value',
   grade: 'Grey-scale grade', stain: 'Staining (6 fibres)', eval: 'Satisfactory / Not satisfactory',
   pair: 'Two readings (from – to)', hand: 'Hand stretch (from – stretched to, claim ± tol)',
-  text: 'Text only (PASS when it matches)', data: 'Report data only',
+  text: 'Text only (PASS when it matches)', fiber: 'Fiber composition (claim % per fiber)', data: 'Report data only',
 };
 
 const S = { user: null, profile: null, people: {}, unsub: null, formats: {}, methods: {}, yarnRefs: [] };
@@ -100,6 +100,22 @@ function cairoDay(dt) {
 const makeReportNo = (stage, dt, n) => { const c = cairoDay(dt); return `NAE${c.yy}${STAGES[stage]?.code || 'XX'}${String(c.doy).padStart(3, '0')}${String(n).padStart(3, '0')}`; };
 const REPORT_NO_RE = /NAE\d{2}[A-Z]{2}\d{6}|NAE[^A-Za-z0-9]{0,3}LAB[^A-Za-z0-9]{0,3}\d{2}[^A-Za-z0-9]{0,3}\d{5}/;
 
+/* ---- fiber composition (AATCC TM20A etc.) ---- */
+const FIBER_SYN = { nylon: 'polyamide', polyamide: 'polyamide', pa: 'polyamide', spandex: 'elastane', elastane: 'elastane', elasthane: 'elastane', lycra: 'elastane',
+  polyester: 'polyester', pes: 'polyester', pet: 'polyester', rubber: 'elastodiene', elastodiene: 'elastodiene', 'natural rubber': 'elastodiene' };
+const fibKey = f => { const k = String(f || '').trim().toLowerCase().replace(/\s+/g, ' '); return FIBER_SYN[k] || k; };
+const fibList = v => (Array.isArray(v) ? v : []).filter(c => c && String(c.fiber || '').trim() && num(c.pct) !== null);
+const fibText = (v, upper) => fibList(v).map(c => upper ? `${+c.pct}% ${String(c.fiber).toUpperCase()}` : `${+c.pct}% ${c.fiber}`).join(upper ? ' ' : ', ');
+function fiberCheck(req, val) {
+  const res = fibList(val); if (!res.length) return null;
+  const claim = fibList(req.claim); if (!claim.length) return 'DATA';
+  const tol = claim.length === 1 ? (num(req.single) ?? 0) : (num(req.blend) ?? 3);   // single fiber 0.0 %, blends ±3.0 %
+  const sum = (arr, k) => arr.filter(c => fibKey(c.fiber) === k).reduce((t, c) => t + num(c.pct), 0);
+  const keys = new Set([...claim, ...res].map(c => fibKey(c.fiber)));
+  for (const k of keys) if (Math.abs(sum(res, k) - sum(claim, k)) > tol + 1e-9) return 'FAIL';
+  return 'PASS';
+}
+
 /* ---------------------- requirements & verdicts --------------------- */
 const widthTol = c => (c < 10 ? 0.5 : c < 50 ? 1.0 : 2.0);
 function effTol(req) {
@@ -124,6 +140,7 @@ function reqText(row, req, dec) {
       return `Claim ${num(req.from) ?? 10} – ${num(req.claim) === null ? '____' : req.claim} ${row.unit || 'cm'} ± ${t === null ? '___' : t + ' ' + (row.unit || 'cm')}` + (L ? `  (stretched ${L.min} – ${L.max})` : '');
     }
     case 'text': return req.text ? `“${req.text}”` + (row.note ? ' – ' + row.note : '') : (row.note || '-');
+    case 'fiber': return `Single Fiber: ${(num(req.single) ?? 0).toFixed(1)}% · Blended Fiber: ±${(num(req.blend) ?? 3).toFixed(1)}% · Claim: ${fibText(req.claim, true) || '____'}`;
     case 'claim': case 'pair': {
       if (row.kind === 'pair' && num(req.claim) === null && num(req.tol) === null) break;
       const t = effTol(req), unitTxt = req.tolType === '%' ? '%' : (row.unit && row.unit !== '%' ? ' ' + row.unit : '');
@@ -168,6 +185,7 @@ function evaluate(row, req, val) {
       const L = limits(row, req); if (!L) return 'DATA';
       return v >= L.min && v <= L.max ? 'PASS' : 'FAIL';
     }
+    case 'fiber': return fiberCheck(req, val);
     case 'text': {
       const v = String(val ?? '').trim(); if (!v) return null;
       const want = String(req.text ?? '').trim(); if (!want) return 'DATA';
@@ -197,6 +215,7 @@ function valueText(row, val, dec) {
   if (row.kind === 'stain') return Array.isArray(val) ? val.map(x => gradeLabel(x, dec) || '__').join(' / ') : '';
   if (row.kind === 'grade') return gradeLabel(val, dec);
   if (row.kind === 'pair') return Array.isArray(val) ? val.filter(x => x !== null && x !== '').join(' – ') : '';
+  if (row.kind === 'fiber') return fibText(val);
   if (row.kind === 'hand') return Array.isArray(val) && val[1] != null ? `${val[0] ?? 10} – ${val[1]} ${row.unit || 'cm'}` : '';
   return String(val);
 }
@@ -208,7 +227,7 @@ function overallOf(rows, R) {
 }
 const allRows = s => s.tests.sections.flatMap(x => x.tests);
 function defaultReq(kind) {
-  return { claim: { claim: null, tol: null, tolType: '%' }, pair: { claim: null, tol: 20, tolType: 'abs' }, hand: { from: 10, claim: null, tol: 2, tolType: 'abs' }, text: { text: '' }, range: { min: null, max: null },
+  return { claim: { claim: null, tol: null, tolType: '%' }, pair: { claim: null, tol: 20, tolType: 'abs' }, hand: { from: 10, claim: null, tol: 2, tolType: 'abs' }, text: { text: '' }, fiber: { claim: [], single: 0, blend: 3 }, range: { min: null, max: null },
     min: { min: null }, max: { max: null }, grade: { min: '4' }, stain: { min: '4' } }[kind] || {};
 }
 
@@ -228,6 +247,7 @@ function applySpecClaims(sections, spec, reqOf) {
   const setClaim = (t, v, what) => { if (num(v) === null || t.kind !== 'claim') return; const r = reqOf(t); if (!r) return; r.claim = num(v); got.add(what); touched.push(t.id); };
   sections.forEach(sec => {
     const code = sec.code || '';
+    sec.tests.forEach(t => { if (t.kind === 'fiber' && (d.composition || []).length) { const r = reqOf(t); if (r) { r.claim = d.composition.map(c => ({ fiber: c.fiber, pct: num(c.pct) })); got.add('fiber composition'); touched.push(t.id); } } });
     if (code === 'WEIGHT') sec.tests.forEach(t => setClaim(t, d.weight.nominal, 'weight'));
     if (code === 'WIDTH') sec.tests.forEach(t => setClaim(t, d.width.nominal, 'width'));
     if (sec.cat === 'ELONGATION & MODULUS' || sec.cat === 'STRETCHABILITY' || /^(STRETCH|TAPE)/.test(code)) {
@@ -271,6 +291,13 @@ function reqFields(row, req, a, dec) {
     case 'hand': return inp('from', 'From (relaxed, ' + esc(row.unit || 'cm') + ')', req.from ?? 10) + inp('claim', 'Stretched to – claim (' + esc(row.unit || 'cm') + ')', req.claim)
         + inp('tol', '± Tolerance (' + esc(row.unit || 'cm') + ')', req.tol);
     case 'text': return `<label class="span2">Required text (result must match)<input ${a} data-f="text" value="${esc(req.text ?? '')}" placeholder="e.g. No change"></label>`;
+    case 'fiber': {
+      const tols = inp('single', 'Single fiber ± (%)', req.single ?? 0) + inp('blend', 'Blended fibers ± (%)', req.blend ?? 3);
+      if (!/data-t=/.test(a)) return tols + '<p class="muted small span2">The fiber claim is entered on each sample (or taken from its specification).</p>';
+      const rows = (Array.isArray(req.claim) && req.claim.length ? req.claim : [{ fiber: '', pct: null }]);
+      return tols + `<div class="span3 fibbox"><span class="lbl">Fiber claim</span>${rows.map((c, i) => `<div class="fibrow"><input ${a} data-fc="${i}" data-k="fiber" list="fibers" placeholder="Fiber" value="${esc(c.fiber ?? '')}"><input ${a} data-fc="${i}" data-k="pct" inputmode="decimal" placeholder="%" value="${esc(c.pct ?? '')}"><span>%</span><button type="button" class="link bad" ${a} data-act="fcdel" data-i="${i}">Remove</button></div>`).join('')}
+        <button type="button" class="btn small" ${a} data-act="fcadd">+ Add fiber</button></div>`;
+    }
     case 'range': return inp('min', 'Min', req.min) + inp('max', 'Max', req.max);
     case 'min': return inp('min', 'Min', req.min);
     case 'max': return inp('max', 'Max', req.max);
@@ -326,7 +353,7 @@ async function pickTest(section) {
 /* ------------------------------ data ------------------------------- */
 let sb = null;
 const API = DEMO ? demoApi() : supaApi();
-const LIST_COLS = 'id,report_no,stage,sample_type,template_code,buyer_name,customer_name,job_po,reference_no,machine_no,item_description,color,priority,due_date,status,overall,summary,received_at,received_by,tested_at,tested_by,approved_at,approved_by';
+const LIST_COLS = 'id,report_no,stage,sample_type,template_code,buyer_name,customer_name,job_po,reference_no,machine_no,sample_req_no,item_description,color,priority,due_date,status,overall,summary,received_at,received_by,tested_at,tested_by,approved_at,approved_by';
 
 function supaApi() {
   const one = ({ data, error }) => { if (error) throw error; return data; };
@@ -542,7 +569,7 @@ function seedDemo(d) {
     const s = {
       id: uid(), report_no: '',
       stage, sample_type: STAGES[stage].type, template_code: fmtCode, buyer_name: f.buyer || pick(['Decathlon', 'H&M', 'Inditex']), customer_name: STAGES[stage].extra ? null : pick(['Delta Garments', 'Nile Apparel', 'Ismailia Knit', 'Canal Textiles']),
-      job_po: STAGES[stage].job === 'none' ? '' : 'PO-' + (4400 + i), reference_no: 'REF-' + (900 + i), machine_no: STAGES[stage].machine ? 'M-' + (1 + (i % 14)) : null, item_description: pick(items), color: '',
+      job_po: STAGES[stage].job === 'none' ? '' : 'PO-' + (4400 + i), reference_no: 'REF-' + (900 + i), machine_no: STAGES[stage].machine ? 'M-' + (1 + (i % 14)) : null, sample_req_no: STAGES[stage].sreq ? 'SR-2026-' + String(140 + i).padStart(4, '0') : null, item_description: pick(items), color: '',
       priority: Math.random() < 0.15 ? 'Urgent' : 'Normal', due_date: null, notes: '', params: {}, photos: [],
       tests: { sections, testedBy: f.testedBy, gradeDecimal: !!f.gradeDecimal, style: f.style || '', formatLabel: f.label },
       received_by: pick(ppl), received_at: rec.toISOString(), status: 'received',
@@ -786,7 +813,7 @@ async function viewDashboard() {
     const rows = list.filter(s =>
       (F.tab === 'all' || (F.tab === 'open' ? OPEN.includes(s.status) : s.status === F.tab)) &&
       (!F.stage || s.stage === F.stage) &&
-      (!q || [s.report_no, s.job_po, s.reference_no, s.machine_no, s.item_description, s.buyer_name, s.customer_name, s.color].join(' ').toLowerCase().includes(q)));
+      (!q || [s.report_no, s.sample_req_no, s.job_po, s.reference_no, s.machine_no, s.item_description, s.buyer_name, s.customer_name, s.color].join(' ').toLowerCase().includes(q)));
     $('#list').innerHTML = rows.length ? rows.slice(0, 200).map(card).join('') : '<div class="empty">No samples here.</div>';
     $('#cnt').textContent = rows.length + ' sample' + (rows.length === 1 ? '' : 's');
     $$('[data-stage]').forEach(b => b.classList.toggle('on', b.dataset.stage === F.stage));
@@ -832,12 +859,12 @@ function card(s) {
       ${s.priority === 'Urgent' ? '<span class="chip urgent">Urgent</span>' : ''}
       ${late ? '<span class="chip urgent">Overdue</span>' : ''}
       ${s.overall ? `<span class="v v-${s.overall}">${s.overall}</span>` : ''}</div>
-    <div class="muted small">${s.job_po ? 'Job ' + esc(s.job_po) + ' · ' : ''}${s.reference_no ? 'Ref ' + esc(s.reference_no) + ' · ' : ''}${s.machine_no ? 'Machine ' + esc(s.machine_no) + ' · ' : ''}${fmtDT(s.received_at)}${s.due_date ? ' · Due ' + fmtDate(s.due_date) : ''}</div>
+    <div class="muted small">${s.job_po ? 'Job ' + esc(s.job_po) + ' · ' : ''}${s.reference_no ? 'Ref ' + esc(s.reference_no) + ' · ' : ''}${s.sample_req_no ? 'Request ' + esc(s.sample_req_no) + ' · ' : ''}${s.machine_no ? 'Machine ' + esc(s.machine_no) + ' · ' : ''}${fmtDT(s.received_at)}${s.due_date ? ' · Due ' + fmtDate(s.due_date) : ''}</div>
   </a>`;
 }
 
 function sampleCsvRows(list) {
-  const cols = ['report_no', 'stage', 'sample_type', 'buyer_name', 'customer_name', 'job_po', 'reference_no', 'machine_no', 'item_description', 'color', 'priority', 'due_date', 'status', 'overall', 'received_at', 'tested_at', 'approved_at'];
+  const cols = ['report_no', 'sample_req_no', 'stage', 'sample_type', 'buyer_name', 'customer_name', 'job_po', 'reference_no', 'machine_no', 'item_description', 'color', 'priority', 'due_date', 'status', 'overall', 'received_at', 'tested_at', 'approved_at'];
   return [cols, ...list.map(s => cols.map(c => (c === 'stage' ? STAGES[s.stage]?.label : s[c])))];
 }
 function downloadCsv(name, rows) {
@@ -868,6 +895,7 @@ function viewReceive() {
         <label id="custwrap">Customer name<input name="customer_name"></label>
         <label id="jobwrap">Job / PO number <em class="reqstar" id="jobstar">*</em><input name="job_po"></label>
         <label id="refwrap">Reference / Format no. <em class="reqstar" id="refstar">*</em><input name="reference_no"></label>
+        <label id="sreqwrap">Sample request no. <em class="reqstar">*</em><input name="sample_req_no" placeholder="e.g. SR-2026-0153"></label>
         <label id="machwrap">Machine number <em class="reqstar">*</em><input name="machine_no" placeholder="e.g. M-12"></label>
         <label class="span2">Item description<input name="item_description" required placeholder="e.g. 25 mm knitted elastic, black"></label>
         <label>Color<input name="color"></label>
@@ -933,6 +961,7 @@ function viewReceive() {
     f.reference_no.required = st.ref === 'required'; $('#refstar').hidden = st.ref !== 'required';
     $('#custwrap').hidden = !!st.extra;
     $('#machwrap').hidden = !st.machine; f.machine_no.required = !!st.machine;
+    $('#sreqwrap').hidden = !st.sreq; f.sample_req_no.required = !!st.sreq;
     drawTests();
   };
   const upd = () => { const n = $$('input[name=t]:checked, input[name=x]:checked, input[name=tp]:checked, input[name=sr]:checked:not([value=""]), .mchk.fixed input', f).length; $('#tcount').textContent = n + ' method' + (n === 1 ? '' : 's') + ' selected'; };
@@ -962,6 +991,7 @@ function viewReceive() {
         stage, sample_type: fd.get('sample_type'), template_code: t.code,
         buyer_name: fd.get('buyer_name'), customer_name: st.extra ? null : fd.get('customer_name'), job_po: st.job === 'none' ? null : fd.get('job_po'),
         ...(st.machine ? { machine_no: fd.get('machine_no') } : {}),
+        ...(st.sreq ? { sample_req_no: fd.get('sample_req_no') } : {}),
         reference_no: fd.get('reference_no'), item_description: fd.get('item_description'), color: fd.get('color'),
         priority: fd.get('priority'), due_date: fd.get('due_date') || null, notes: fd.get('notes'),
         tests: { sections, testedBy: t.testedBy, gradeDecimal: !!t.gradeDecimal, style: t.style || '', formatLabel: t.label, specApplied }, params,
@@ -994,12 +1024,19 @@ async function viewSample(id) {
       case 'eval': return `<div class="seg">${['Satisfactory', 'Not satisfactory'].map(o => `<label><input type="radio" name="ev-${t.id}" ${a} data-v="v" value="${o}" ${v === o ? 'checked' : ''}><span>${o}</span></label>`).join('')}</div>`;
       case 'hand': return `<div class="pair hand"><input ${a} data-v="0" inputmode="decimal" title="Relaxed length" value="${esc(Array.isArray(v) && v[0] != null ? v[0] : (R[t.id].req?.from ?? 10))}"><span>–</span><input ${a} data-v="1" inputmode="decimal" placeholder="stretched to" value="${esc(Array.isArray(v) ? v[1] ?? '' : '')}"><em>${esc(t.unit || 'cm')}</em></div>`;
       case 'text': return `<input ${a} data-v="v" class="big" placeholder="Result (text)" value="${esc(v ?? '')}">`;
+      case 'fiber': {
+        const claim = Array.isArray(R[t.id].req?.claim) ? R[t.id].req.claim : [];
+        const rows = Array.isArray(v) && v.length ? v : (claim.length ? claim.map(c => ({ fiber: c.fiber, pct: null })) : [{ fiber: '', pct: null }]);
+        const tot = fibList(v).reduce((x, c) => x + num(c.pct), 0);
+        return `<div class="fibbox">${rows.map((c, i) => `<div class="fibrow"><input ${a} data-fv="${i}" data-k="fiber" list="fibers" placeholder="Fiber" value="${esc(c.fiber ?? '')}"><input ${a} data-fv="${i}" data-k="pct" inputmode="decimal" placeholder="Result %" class="big" value="${esc(c.pct ?? '')}"><span>%</span>${editable ? `<button type="button" class="link bad" data-act="fvdel" data-t="${t.id}" data-i="${i}">Remove</button>` : ''}</div>`).join('')}
+          <div class="row-between">${editable ? `<button type="button" class="btn small" data-act="fvadd" data-t="${t.id}">+ Add fiber</button>` : '<span></span>'}<span class="muted small" id="ft-${t.id}">${tot ? 'Total ' + r3(tot) + '%' : ''}</span></div></div>`;
+      }
       case 'pair': return `<div class="pair"><input ${a} data-v="0" inputmode="decimal" placeholder="from" value="${esc(Array.isArray(v) ? v[0] ?? '' : '')}"><span>–</span><input ${a} data-v="1" inputmode="decimal" placeholder="to (optional)" value="${esc(Array.isArray(v) ? v[1] ?? '' : '')}"><em>${esc(t.unit)}</em></div>`;
       case 'data': return `<div class="unitin"><input ${a} data-v="v" class="big" placeholder="Result" value="${esc(v ?? '')}"><em>${esc(t.unit)}</em></div>`;
       default: return `<div class="unitin"><input ${a} data-v="v" class="big" inputmode="decimal" placeholder="Result" value="${esc(v ?? '')}"><em>${esc(t.unit)}</em></div>`;
     }
   };
-  const needReq = t => (['claim'].includes(t.kind) && num(R[t.id].req?.claim) === null && (effTol(R[t.id].req) !== null || R[t.id].req?.auto)) || (t.kind === 'hand' && num(R[t.id].req?.claim) === null);
+  const needReq = t => (['claim'].includes(t.kind) && num(R[t.id].req?.claim) === null && (effTol(R[t.id].req) !== null || R[t.id].req?.auto)) || (t.kind === 'hand' && num(R[t.id].req?.claim) === null) || (t.kind === 'fiber' && !fibList(R[t.id].req?.claim).length);
   const testRow = t => {
     const r = R[t.id], fv = finalVerdict(r), hasReq = !['eval', 'data'].includes(t.kind);
     return `<div class="trow" id="row-${t.id}">
@@ -1042,7 +1079,7 @@ async function viewSample(id) {
     <div class="chips"><span class="chip stage-${s.stage}">${esc(STAGES[s.stage].label)}</span><span class="chip">${esc(s.sample_type)}</span>
       ${s.priority === 'Urgent' ? '<span class="chip urgent">Urgent</span>' : ''}${s.overall ? `<span class="v v-${s.overall}">${s.overall}</span>` : ''}</div>
     <dl class="info">
-      <dt>Buyer</dt><dd>${esc(s.buyer_name)}</dd>${STAGES[s.stage].extra ? '' : `<dt>Customer</dt><dd>${esc(s.customer_name)}</dd>`}${STAGES[s.stage].machine || s.machine_no ? `<dt>Machine no.</dt><dd>${esc(s.machine_no)}</dd>` : ''}
+      <dt>Buyer</dt><dd>${esc(s.buyer_name)}</dd>${STAGES[s.stage].extra ? '' : `<dt>Customer</dt><dd>${esc(s.customer_name)}</dd>`}${STAGES[s.stage].machine || s.machine_no ? `<dt>Machine no.</dt><dd>${esc(s.machine_no)}</dd>` : ''}${STAGES[s.stage].sreq || s.sample_req_no ? `<dt>Sample request no.</dt><dd>${esc(s.sample_req_no)}</dd>` : ''}
       ${s.job_po || STAGES[s.stage].job !== 'none' ? `<dt>Job / PO</dt><dd>${esc(s.job_po)}</dd>` : ''}<dt>Reference</dt><dd>${esc(s.reference_no)}</dd>
       <dt>Item</dt><dd>${esc(s.item_description)}</dd><dt>Color</dt><dd>${esc(s.color)}</dd>
       <dt>Received</dt><dd>${fmtDT(s.received_at)} ${who(s.received_by) ? '· ' + esc(who(s.received_by)) : ''}</dd>
@@ -1054,6 +1091,7 @@ async function viewSample(id) {
       ${editable ? '<button type="button" class="btn small" data-act="specclaims">Take claims from specification</button>' : ''}</div>
     <div class="progress"><div id="pbar"></div></div><div class="muted small" id="ptext"></div>
   </div>
+  <datalist id="fibers">${['Polyamide', 'Elastane', 'Polyester', 'Elastodiene (rubber)', 'Cotton', 'Polypropylene', 'Viscose', 'Acrylic', 'Wool', 'Metallic'].map(f => `<option value="${f}">`).join('')}</datalist>
   <div id="secs">${s.tests.sections.map(secHtml).join('')}</div>
   ${editReq ? '<button type="button" class="btn addbtn big" data-act="addmethod">+ Add test method</button>' : ''}
   <section class="card">
@@ -1164,6 +1202,18 @@ async function viewSample(id) {
       return;
     }
     const tid = el.dataset.t; if (!tid) return;
+    if (el.dataset.fv !== undefined || el.dataset.fc !== undefined) {
+      const rf = R[tid], readRows = sel => { const m = {}; $$(sel).forEach(x => { const i = x.dataset.fv ?? x.dataset.fc; (m[i] = m[i] || {})[x.dataset.k] = x.dataset.k === 'pct' ? num(x.value) : x.value.trim(); });
+        return Object.keys(m).sort((p, q) => p - q).map(i => ({ fiber: m[i].fiber || '', pct: m[i].pct ?? null })); };
+      if (el.dataset.fv !== undefined) { rf.value = readRows(`#row-${tid} .val [data-fv]`); const tot = fibList(rf.value).reduce((x, c) => x + num(c.pct), 0); const ft = $('#ft-' + tid); if (ft) ft.textContent = tot ? 'Total ' + r3(tot) + '%' : ''; }
+      else {
+        rf.req = { ...rf.req, claim: readRows(`#re-${tid} [data-fc]`) };
+        const vbox = $(`#row-${tid} .val`), fr = findRow(tid);   // fill the result rows with the claimed fibers while no result is entered
+        if (e.type === 'change' && vbox && fr.t && !fibList(rf.value).length && !$$(`#row-${tid} .val [data-fv]`).some(x => x.value.trim() && x.dataset.k === 'pct')) { rf.value = null; vbox.innerHTML = valueInput(fr.t); }
+      }
+      if (e.type === 'change' || el.dataset.k === 'pct') { recompute(tid); save(tid); }
+      return;
+    }
     const { t } = findRow(tid), r = R[tid];
     if (el.dataset.f) {
       const f = el.dataset.f;
@@ -1195,6 +1245,16 @@ async function viewSample(id) {
     const act = b.dataset.act, tid = b.dataset.t, secId = b.dataset.sec;
     const sec = secId && s.tests.sections.find(x => x.id === secId);
     if (act === 'edit') $('#re-' + tid).classList.toggle('open');
+    if (['fcadd', 'fcdel', 'fvadd', 'fvdel'].includes(act)) {
+      const rf = R[tid], i = +b.dataset.i;
+      if (act === 'fcadd') rf.req = { ...rf.req, claim: [...(rf.req.claim || []), { fiber: '', pct: null }] };
+      if (act === 'fcdel') rf.req = { ...rf.req, claim: (rf.req.claim || []).filter((_, j) => j !== i) };
+      const shown = $$(`#row-${tid} .val [data-fv]`).reduce((m, x) => { (m[x.dataset.fv] = m[x.dataset.fv] || {})[x.dataset.k] = x.dataset.k === 'pct' ? num(x.value) : x.value.trim(); return m; }, {});
+      const cur = Object.keys(shown).sort((p, q) => p - q).map(k => ({ fiber: shown[k].fiber || '', pct: shown[k].pct ?? null }));
+      if (act === 'fvadd') rf.value = [...cur, { fiber: '', pct: null }];
+      if (act === 'fvdel') rf.value = cur.filter((_, j) => j !== i);
+      redrawRow(tid); save(tid); return;
+    }
     if (act === 'rename') {
       const { t } = findRow(tid);
       const nn = await modal(`<h3>Rename this test</h3><p class="muted small">For example Modulus at 30% → Modulus at 20%. The requirement and result stay.</p><label>Test name<input id="rnm" value="${esc(t.name)}"></label>`,
@@ -1343,7 +1403,7 @@ async function viewReport(id) {
       <div class="stamp s-${ov || 'none'}"><small>Overall result</small><b>${ov || 'PENDING'}</b></div></div>
     <div class="rinfo">
       ${[['Report number', s.report_no], ['Date checked', fmtDate(s.tested_at || s.received_at)], ['Stage', STAGES[s.stage].label], ['Sample / Production', s.sample_type],
-         ...(job ? [['Job / PO number', s.job_po]] : []), ['Reference / Format no.', s.reference_no], ['Buyer', s.buyer_name], ...(STAGES[s.stage].extra ? [] : [['Customer', s.customer_name]]), ...(STAGES[s.stage].machine || s.machine_no ? [['Machine number', s.machine_no]] : []),
+         ...(job ? [['Job / PO number', s.job_po]] : []), ['Reference / Format no.', s.reference_no], ['Buyer', s.buyer_name], ...(STAGES[s.stage].extra ? [] : [['Customer', s.customer_name]]), ...(STAGES[s.stage].machine || s.machine_no ? [['Machine number', s.machine_no]] : []), ...(STAGES[s.stage].sreq || s.sample_req_no ? [['Sample request no.', s.sample_req_no]] : []),
          ['Item description', s.item_description + (s.color ? ' – ' + s.color : '')], ['Received', fmtDate(s.received_at)]]
         .map(([k, v]) => `<div><span>${esc(k)}</span><b>${esc(v || '—')}</b></div>`).join('')}
     </div>
@@ -1887,8 +1947,8 @@ async function downloadXlsx(file, sheets) {
 }
 const xlDate = d => (d ? new Date(d).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
 function sampleXlRows(list) {
-  return [['Report no.', 'Stage', 'Sample / Production', 'Buyer', 'Customer', 'Job / PO', 'Reference', 'Machine no.', 'Item', 'Color', 'Priority', 'Due date', 'Status', 'Overall result', 'Tests', 'Pass', 'Fail', 'Data', 'Failed tests', 'Received', 'Received by', 'Submitted', 'Tested by', 'Approved', 'Approved by'],
-    ...list.map(s => [s.report_no, STAGES[s.stage]?.label, s.sample_type, s.buyer_name, s.customer_name, s.job_po, s.reference_no, s.machine_no, s.item_description, s.color, s.priority, s.due_date || '',
+  return [['Report no.', 'Sample request no.', 'Stage', 'Sample / Production', 'Buyer', 'Customer', 'Job / PO', 'Reference', 'Machine no.', 'Item', 'Color', 'Priority', 'Due date', 'Status', 'Overall result', 'Tests', 'Pass', 'Fail', 'Data', 'Failed tests', 'Received', 'Received by', 'Submitted', 'Tested by', 'Approved', 'Approved by'],
+    ...list.map(s => [s.report_no, s.sample_req_no || '', STAGES[s.stage]?.label, s.sample_type, s.buyer_name, s.customer_name, s.job_po, s.reference_no, s.machine_no, s.item_description, s.color, s.priority, s.due_date || '',
       STATUS[s.status]?.label, s.overall || '', s.summary?.total ?? '', s.summary?.pass ?? '', s.summary?.fail ?? '', s.summary?.data ?? '', (s.summary?.fails || []).join('; '),
       xlDate(s.received_at), who(s.received_by), xlDate(s.tested_at), who(s.tested_by), xlDate(s.approved_at), who(s.approved_by)])];
 }
@@ -2174,7 +2234,7 @@ async function viewSpecEdit(id) {
     if (s.reference_no) { sp.ref_no = s.reference_no; got.push('reference no.'); }
     if (s.buyer_name) { sp.buyer = s.buyer_name; got.push('buyer'); }
     if (!sp.description && s.item_description) sp.description = s.item_description;
-    d.sampleReq = s.report_no; d.sampleId = s.id;
+    d.sampleReq = s.sample_req_no || s.report_no; d.sampleId = s.id;
     const w = first('WEIGHT'); if (w && num(val(w.tests[0])) !== null) { d.weight.nominal = num(val(w.tests[0])); got.push('weight per meter'); }
     const wd = first('WIDTH'); if (wd && num(val(wd.tests[0])) !== null) { d.width.nominal = num(val(wd.tests[0])); got.push('width'); }
     const ss = secs.find(x => x.cat === 'ELONGATION & MODULUS' || x.cat === 'STRETCHABILITY' || /^(STRETCH|TAPE)/.test(x.code || ''));
@@ -2382,6 +2442,8 @@ const HELP = [
     ['How report numbers are made', 'NAE + year (26) + SR / PR / ES / EP / TS (request type) + day of the year (001–366) + number that day (001…), e.g. NAE26PR353001', '#/', ''],
     ['Delete a test request', 'Test sheet → Delete request (bottom bar) → reason. Only before it is submitted for approval. The log is under Users & rights → Deleted test requests', '#/', 'delete_req'],
     ['E-signatures', 'Administrator: Users & rights → each person → Upload signature (a photo or scan of the signature, ideally on white or transparent). It prints on the test report: Tested by (technician), Checked by (supervisor), Approved by (head)', '#/users', 'users'],
+    ['Fiber analysis (AATCC TM20A)', 'Receive sample → + Add more test methods → FIBER CONTENT → Fiber Analysis: Quantitative. On the test sheet: Edit → Fiber claim (e.g. 78% Polyamide, 22% Elastane); single fiber ±0.0%, blended ±3.0% (editable). Enter the result % per fiber', '#/new', 'receive'],
+    ['Sample request no.', 'Receive sample → Sample Room → Sample request no. (required). Shown on the test sheet and report, and used in the specification PDF name', '#/new', 'receive'],
     ['My name, password, sign out', 'Computer: your name at the bottom left. Phone: More', '#/account', ''],
   ] },
 ];

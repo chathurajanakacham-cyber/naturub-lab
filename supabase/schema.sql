@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 10
+--  Supabase database schema  –  version 11
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -174,7 +174,11 @@ create table if not exists public.samples (
 );
 alter table public.samples add column if not exists summary jsonb;   -- counts + failed tests, for reports
 
-alter table public.samples add column if not exists machine_no text;           -- extra duty
+alter table public.samples add column if not exists machine_no text;           -- tape setting
+alter table public.samples add column if not exists sample_req_no text;        -- Sample Room request no.
+alter table public.samples drop constraint if exists samples_sreq_required;
+alter table public.samples add constraint samples_sreq_required check (
+  stage <> 'sample_room' or coalesce(sample_req_no,'') <> '') not valid;
 
 -- Required numbers per stage:
 --   Production Request, Extra Duty – Production: Job + Reference
