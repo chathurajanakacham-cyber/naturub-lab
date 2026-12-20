@@ -2105,12 +2105,19 @@ async function viewYarns() {
 /* the spec's stretch & recovery block follows one Stretch & Recovery test method */
 const stretchMethods = () => Object.values(S.methods).filter(m => m.active !== false && !m.stage && (m.cat === 'ELONGATION & MODULUS' || /^STRETCH/.test(m.code || '')));
 const loadUnit = m => { const p = (m.params || []).find(x => x.key === 'load'); const u = p && /\(([^)]+)\)/.exec(p.label); return u ? u[1].replace(/^lbs$/, 'lbf') : 'lbf'; };
+/* ISO 20932: the extension range on a specification is nominal ± points (120 ± 20 = 100 – 140 %), never a % of the nominal */
+const SPEC_ISO_EXT_TOL = 20;
+const isIsoExt = (st, l) => /ISO\s*20932/i.test(st?.method || '') && /extension|stretch/i.test(l.name) && (l.unit || '%') === '%' && l.kind === 'claim';
+function isoExtFix(st) {
+  (st?.lines || []).forEach(l => { if (isIsoExt(st, l) && l.tolType !== 'abs') { l.tolType = 'abs'; l.tol = SPEC_ISO_EXT_TOL; } if (isIsoExt(st, l) && num(l.tol) === null) l.tol = SPEC_ISO_EXT_TOL; });
+  return st;
+}
 function stretchFromMethod(m, old) {
   const prev = Object.fromEntries((old?.lines || []).map(l => [l.name, l]));
   return { code: m.code || '', method: m.method, title: m.title, load: old?.load ?? '', unit: old && old.code === m.code ? old.unit : loadUnit(m),
     lines: m.tests.map(t => { const o = prev[t.name];
       return { name: t.name, unit: t.unit, kind: t.kind === 'min' ? 'min' : t.kind === 'claim' ? 'claim' : 'data', nominal: o?.nominal ?? null,
-        tol: num(t.req?.tol), tolType: t.req?.tolType || '%', min: t.kind === 'min' ? (o?.min ?? num(t.req?.min)) : null }; }) };
+        tol: (old && old.code === m.code ? o?.tol : undefined) ?? (/ISO\s*20932/i.test(m.method) && t.kind === 'claim' && t.unit === '%' ? SPEC_ISO_EXT_TOL : num(t.req?.tol)), tolType: t.req?.tolType || '%', min: t.kind === 'min' ? (o?.min ?? num(t.req?.min)) : null }; }) };
 }
 function lineRange(l) {
   if (l.kind !== 'claim') return null;
@@ -2129,6 +2136,7 @@ function specMigrate(d) {
 function specData(raw) {
   const d = { ...specDefault(), ...(raw || {}) };
   if (!d.stretch && (d.modulus || d.extension)) specMigrate(d);
+  if (d.stretch) isoExtFix(d.stretch);
   if (!d.joint) d.joint = { item: '', packing: '', length: null };
   if (d.shrinkTemp === undefined) d.shrinkTemp = '50';
   if (!Array.isArray(d.fastCodes)) d.fastCodes = [];
@@ -2306,7 +2314,7 @@ async function viewSpecEdit(id) {
             ${l.kind === 'min' ? `<td class="muted">—</td><td class="muted">—</td><td class="muted">—</td><td><input ${a2('min')} inputmode="decimal" value="${esc(l.min ?? '')}" class="w4"> ${esc(l.unit || '')}${l.result != null ? `<br><small class="muted">tested ${esc(l.result)}</small>` : ''}</td><td class="muted">—</td>`
             : l.kind === 'data' ? `<td><input ${a2('nominal')} inputmode="decimal" value="${esc(l.nominal ?? '')}" class="w6"></td><td colspan="4" class="muted small">reported value</td>`
             : `<td><input ${a2('nominal')} inputmode="decimal" value="${esc(l.nominal ?? '')}" class="w6"></td><td><input ${a2('tol')} inputmode="decimal" value="${esc(l.tol ?? '')}" class="w4"></td>
-               <td><select ${a2('tolType')}><option value="%" ${l.tolType === '%' ? 'selected' : ''}>% of nominal</option><option value="abs" ${l.tolType !== '%' ? 'selected' : ''}>± ${esc(l.unit || 'units')}</option></select></td><td><b>${r.min ?? '—'}</b></td><td><b>${r.max ?? '—'}</b></td>`}
+               <td><select ${a2('tolType')}><option value="%" ${l.tolType === '%' ? 'selected' : ''}>% of nominal</option><option value="abs" ${l.tolType !== '%' ? 'selected' : ''}>${l.unit === '%' ? '± points (e.g. 120 ± 20 = 100–140%)' : '± ' + esc(l.unit || 'units')}</option></select></td><td><b>${r.min ?? '—'}</b></td><td><b>${r.max ?? '—'}</b></td>`}
             <td><button class="link bad" data-sldel="${i}">Remove</button></td></tr>`; }).join('')}
       </tbody></table></div>
       <div class="fbtns"><button class="btn small" id="sladdm">+ Modulus point</button><button class="btn small" id="sladdr">+ Recovery time</button><button class="btn small" id="sladdx">+ Other line</button></div>
@@ -2391,6 +2399,9 @@ async function viewSpecEdit(id) {
     d.sampleReq = s.sample_req_no || s.report_no; d.sampleId = s.id;
     const w = first('WEIGHT'); if (w && num(val(w.tests[0])) !== null) { d.weight.nominal = num(val(w.tests[0])); got.push('weight per meter'); }
     const wd = first('WIDTH'); if (wd && num(val(wd.tests[0])) !== null) { d.width.nominal = num(val(wd.tests[0])); got.push('width'); }
+    const pk = first('PICKS') || secs.find(x => x.tests.some(t => /pick/i.test(t.id + ' ' + t.name)));
+    const pt = pk && pk.tests.find(t => /pick/i.test(t.id + ' ' + t.name));
+    if (pt && val(pt) != null && String(val(pt)).trim() !== '') { d.picks = String(val(pt)).trim(); got.push('picks'); }
     const ss = secs.find(x => x.cat === 'ELONGATION & MODULUS' || x.cat === 'STRETCHABILITY' || /^(STRETCH|TAPE)/.test(x.code || ''));
     if (ss) {
       const base = S.methods[ss.code] && !S.methods[ss.code].stage ? S.methods[ss.code] : ss;
@@ -2398,7 +2409,8 @@ async function viewSpecEdit(id) {
       d.stretch.load = s.params?.[ss.id]?.load || '';
       d.stretch.lines.forEach((l, i) => { const t = ss.tests[i], r = R[t.id], v = num(r?.value);
         if (l.kind === 'min') { l.min = num(r?.req?.min) ?? l.min; l.result = v; } else l.nominal = v;
-        if (l.kind === 'claim' && r?.req && num(r.req.tol) !== null) { l.tol = num(r.req.tol); l.tolType = r.req.tolType || l.tolType; } });
+        if (l.kind === 'claim' && r?.req && num(r.req.tol) !== null && !isIsoExt(d.stretch, l)) { l.tol = num(r.req.tol); l.tolType = r.req.tolType || l.tolType; } });
+      isoExtFix(d.stretch);
       got.push(`stretch & recovery (${ss.method})`);
     }
     dirty = true; draw();
@@ -2434,6 +2446,7 @@ async function viewSpecEdit(id) {
       if (no) d.sampleReq = no;
       const resOf = re => { const ln = lines.find(x => re.test(x) && /(PASS|FAIL|DATA)\s*$/.test(x)); if (!ln) return null; const m = ln.match(/(-?\d+(?:\.\d+)?)(?:\s*[–-]\s*(-?\d+(?:\.\d+)?))?\s*(?:[a-z%/]+\s*)?(PASS|FAIL|DATA)\s*$/i); return m ? num(m[2] ?? m[1]) : null; };
       const wv = resOf(/^Weight\b/i); if (wv !== null) { d.weight.nominal = wv; got.push('weight per meter'); }
+      const pv = resOf(/^Picks\b/i); if (pv !== null) { d.picks = String(pv); got.push('picks'); }
       const meth = (text.match(/ASTM D ?4964|ISO 20932|LTD 06/i) || [])[0];
       const mm = meth && stretchMethods().find(m => m.method.replace(/\s/g, '').toLowerCase() === meth.replace(/\s/g, '').toLowerCase());
       if (mm) {
