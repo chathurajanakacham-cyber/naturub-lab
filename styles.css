@@ -459,3 +459,4 @@ h1 { font-size: 1.6rem; }
 .spnote { font-size: .78em; color: #555; margin-top: 3px; }
 h3 .link { font-size: .85rem; margin-left: .5rem; }
 .jdefs td, .jtable td { white-space: normal; } .jtable td:nth-child(5) { min-width: 14rem; }
+.cfpick { margin: .4rem 0 .6rem; } .finpick { display: flex; flex-wrap: wrap; gap: .3rem 1.2rem; margin-bottom: .4rem; }

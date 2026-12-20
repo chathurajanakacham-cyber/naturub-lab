@@ -921,10 +921,16 @@ function viewReceive() {
   const drawTests = () => {
     const st = STAGES[curStage()];
     if (st.tape) {
-      $('#thint').textContent = 'Tape setting: stretchability only. The tolerance is fixed for every buyer – ASTM D4964 ±5% of the claim, ISO 20932 ±10% of the claim.';
+      $('#thint').textContent = 'Tape setting: Weight per meter and Hand stretch are ticked by default. Choose the stretch & recovery method (tolerance fixed for every buyer – ASTM D4964 ±5% of the claim, ISO 20932 ±10 from the claim), then add any other test methods requested.';
       const tm = Object.values(S.methods).filter(m => m.stage === 'tape_setting' && m.active !== false);
-      $('#tpick').innerHTML = `<div class="checks">${tm.map((m, i) => `<label class="chk mchk"><input type="checkbox" name="tp" value="${esc(m.code)}" ${i ? '' : 'checked'}><span><b>${esc(m.title)}</b> <small>[${esc(m.method)}]</small><br><small class="muted">${esc(reqText(m.tests[0], m.tests[0].req, false))}</small></span></label>`).join('')}</div>`;
-      $('#xwrap').hidden = true;
+      const card = (m, input) => `<label class="chk mchk">${input}<span><b>${esc(m.title)}</b> <small>[${esc(m.method)}]</small><br><small class="muted">${esc(reqText(m.tests[0], m.tests[0].req, false))}</small></span></label>`;
+      $('#tpick').innerHTML = `<div class="checks"><b class="catlbl full">Default tests</b>
+        ${EXTRA.mandatory.map(c => S.methods[c]).filter(Boolean).map(m => card(m, `<input type="checkbox" name="td" value="${esc(m.code)}" checked>`)).join('')}
+        <b class="catlbl full">Stretch &amp; recovery – choose the method</b>
+        ${tm.map((m, i) => card(m, `<input type="radio" name="sr" value="${esc(m.code)}" ${i ? '' : 'checked'}>`)).join('')}
+        <label class="chk mchk"><input type="radio" name="sr" value=""><span><b>Not requested</b></span></label></div>`;
+      $('#xwrap').hidden = false; $('#xwrap').open = false;
+      $('#xpick').innerHTML = methodChecklist('x', m => !m.stage && !EXTRA.mandatory.includes(m.code) && !EXTRA.stretch.includes(m.code));
     } else if (st.extra) {
       const t = S.formats[f.template_code.value];
       f.buyer_name.value = t.buyer || '';
@@ -965,8 +971,8 @@ function viewReceive() {
     $('#sreqwrap').hidden = !st.sreq; f.sample_req_no.required = !!st.sreq;
     drawTests();
   };
-  const upd = () => { const n = $$('input[name=t]:checked, input[name=x]:checked, input[name=tp]:checked, input[name=sr]:checked:not([value=""]), .mchk.fixed input', f).length; $('#tcount').textContent = n + ' method' + (n === 1 ? '' : 's') + ' selected'; };
-  f.addEventListener('change', e => { if (['t', 'x', 'tp', 'sr'].includes(e.target.name)) upd(); });
+  const upd = () => { const n = $$('input[name=t]:checked, input[name=x]:checked, input[name=tp]:checked, input[name=td]:checked, input[name=sr]:checked:not([value=""]), .mchk.fixed input', f).length; $('#tcount').textContent = n + ' method' + (n === 1 ? '' : 's') + ' selected'; };
+  f.addEventListener('change', e => { if (['t', 'x', 'tp', 'td', 'sr'].includes(e.target.name)) upd(); });
   f.template_code.onchange = drawTests;
   $$('[name=stage]', f).forEach(r => r.onchange = drawStage);
   drawStage();
@@ -976,7 +982,7 @@ function viewReceive() {
     const fd = new FormData(f), stage = fd.get('stage'), st = STAGES[stage];
     const t = st.tape ? { code: 'TAPE', label: 'Tape Setting', testedBy: 'Laboratory Supervisor', gradeDecimal: false, style: 'tape', sections: [] } : S.formats[fd.get('template_code')];
     const fb = fromBuyer(t);
-    const chosen = st.tape ? fd.getAll('tp').map(c => S.methods[c])
+    const chosen = st.tape ? [...fd.getAll('td'), ...(fd.get('sr') ? [fd.get('sr')] : []), ...fd.getAll('x')].map(c => S.methods[c]).filter(Boolean)
       : st.extra ? [...EXTRA.mandatory.map(fb), ...(fd.get('sr') ? [fb(fd.get('sr'))] : []), ...fd.getAll('x').map(c => S.methods[c])].filter(Boolean)
       : [...fd.getAll('t').map(i => t.sections[+i]), ...fd.getAll('x').map(c => S.methods[c])];
     if (!chosen.length) return toast('Select at least one test method', true);
@@ -1174,7 +1180,7 @@ async function viewSample(id) {
   /* --- edit registration (back to the receiving step) --- */
   const editRegistration = async () => {
     const tape = s.stage === 'tape_setting';
-    const filter = m => (tape ? m.stage === 'tape_setting' : !m.stage);
+    const filter = m => (tape ? (m.stage === 'tape_setting' || !m.stage) : !m.stage);
     const codesNow = new Set(s.tests.sections.map(x => x.code).filter(Boolean));
     const stOpts = Object.entries(STAGES).filter(([k, v]) => tape ? v.tape : !v.tape).map(([k, v]) => `<option value="${k}" ${k === s.stage ? 'selected' : ''}>${esc(v.label)}</option>`).join('');
     const fld = (n, label, v, x = '') => `<label id="rg-${n}">${label}<input name="${n}" value="${esc(v ?? '')}" ${x}></label>`;
@@ -1390,7 +1396,7 @@ async function viewSample(id) {
       redrawSecs(); toast('Test method removed');
     }
     if (act === 'addmethod') {
-      const codes = await pickMethods('Add test methods to ' + s.report_no, m => (s.stage === 'tape_setting' ? m.stage === 'tape_setting' : !m.stage)); if (!codes?.length) return;
+      const codes = await pickMethods('Add test methods to ' + s.report_no, m => (s.stage === 'tape_setting' ? (m.stage === 'tape_setting' || !m.stage) : !m.stage)); if (!codes?.length) return;
       const used = new Set(s.tests.sections.map(x => x.id)); s.params = s.params || {};
       codes.forEach(c => { const sc = snapMethod(S.methods[c], used); s.tests.sections.push(sc); sc.tests.forEach(ensure); sc.params.forEach(p => { if (p.def) (s.params[sc.id] = s.params[sc.id] || {})[p.key] = p.def; }); });
       try { await API.updateSample(id, { tests: s.tests, params: s.params }); } catch (er) { toast('Not added: ' + errMsg(er), true); viewSample(id); return; }
@@ -2123,6 +2129,10 @@ function specData(raw) {
   const d = { ...specDefault(), ...(raw || {}) };
   if (!d.stretch && (d.modulus || d.extension)) specMigrate(d);
   if (!d.joint) d.joint = { item: '', packing: '', length: null };
+  if (d.shrinkTemp === undefined) d.shrinkTemp = '50';
+  if (!Array.isArray(d.fastCodes)) d.fastCodes = [];
+  if (!Array.isArray(d.finPick)) d.finPick = [];
+  if (d.fastPick === undefined) d.fastPick = /^(ISO|AATCC) Standard$/.test(d.fastness || '') ? d.fastness : (d.fastness ? 'manual' : 'ISO Standard');
   if (!d.stretch) d.stretch = S.methods.STRETCH_ASTM ? stretchFromMethod(S.methods.STRETCH_ASTM) : { code: '', method: '', title: '', load: '', unit: 'lbf', lines: [] };
   return d;
 }
@@ -2136,7 +2146,7 @@ function specDefault() {
     sampleReq: '', sampleId: '',
     composition: [], yarns: [{ role: 'Warp', desc: '', material: 'Nylon', weight: null }, { role: 'Weft', desc: '', material: 'Nylon', weight: null }, { role: 'Elastane', desc: '', material: 'Spandex', weight: null }],
     warp: '', weft: '', elastane: '', joints: '', joint: { item: '', packing: '', length: null }, fastness: 'ISO Standard',
-    shrinkMethod: 'AATCC 135', shrinkage: '', finishing: 'None', logo: [], remarks: '',
+    shrinkMethod: 'AATCC 135', shrinkage: '', shrinkTemp: '50', finishing: 'None', fastPick: 'ISO Standard', fastCodes: [], finPick: [], logo: [], remarks: '',
     date: new Date().toISOString().slice(0, 10), decimals: 0,
   };
 }
@@ -2184,6 +2194,13 @@ const jointTableHtml = () => {
 async function viewJoints() {
   page(`<div class="row-between"><h1>Joint allowance</h1><a class="link" href="#/specs">← Specifications</a></div><section class="card">${jointTableHtml()}</section>`);
 }
+const FINISH_ROUTES = ['Continuous dye', 'Heat finish', 'Chemical finish', 'Water finish'];
+const cfMethods = () => Object.values(S.methods).filter(m => m.cat === 'COLOR FASTNESS' && m.active !== false && !m.stage);
+const shrinkMethods = () => Object.values(S.methods).filter(m => m.active !== false && !m.stage && (m.tests || []).some(t => /shrink/i.test(t.id + ' ' + t.name)));
+const cfText = d => cfMethods().filter(m => d.fastCodes.includes(m.code)).map(m => `${m.title} [${m.method}]`).join(', ');
+const pct1 = n => (n > 0 ? '+' : '') + n.toFixed(1) + '%';
+const shrinkReqText = t => { const r = t.req || {}, lo = num(r.min), hi = num(r.max);
+  return lo !== null && hi !== null ? `${pct1(lo)} to ${pct1(hi)}` : lo !== null ? `Min ${pct1(lo)}` : hi !== null ? `Max ${pct1(hi)}` : ''; };
 const compText = c => (c || []).map(x => `${x.fiber} ${x.pct}%`).join(' / ');
 
 async function viewSpecs() {
@@ -2214,7 +2231,7 @@ async function viewSpecs() {
     ['Reference no.', 'Description', 'Buyer', 'Sample request no.', 'Status', 'Woven / Knitted', 'Gauge', 'Width (mm)', 'Width tol (mm)', 'Weight /100 cm (g)', 'Weight tol %', 'Picks /cm', 'Composition', 'Stretch & recovery method', 'Load', 'Stretch & recovery (nominal, min – max)', 'Warp yarn', 'Weft yarn', 'Elastane', 'Joints', 'Colour fastness', 'Shrinkage', 'Finishing route', 'Date created'],
     ...list.map(s => { const d = specData(s.data), st = d.stretch;
       return [s.ref_no, s.description, s.buyer, d.sampleReq, s.status, d.construction, d.gauge, num(d.width.nominal), specWidthTol(d.width), num(d.weight.nominal), num(d.weight.tol), d.picks, compText(d.composition), `${st.title} [${st.method}]`, st.load ? st.load + ' ' + st.unit : '',
-        st.lines.map(l => { const r = lineRange(l); return `${l.name}: ${l.kind === 'min' ? 'Min ' + (l.min ?? '') : (l.nominal ?? '')}${r ? ` (${r.min} – ${r.max})` : ''}`; }).join('; '), d.warp, d.weft, d.elastane, d.joints, d.fastness, `${d.shrinkage} [${d.shrinkMethod}]`, d.finishing, d.date]; })] }]);
+        st.lines.map(l => { const r = lineRange(l); return `${l.name}: ${l.kind === 'min' ? 'Min ' + (l.min ?? '') : (l.nominal ?? '')}${r ? ` (${r.min} – ${r.max})` : ''}`; }).join('; '), d.warp, d.weft, d.elastane, d.joints, d.fastness, `${d.shrinkage} [${d.shrinkMethod}]${d.shrinkTemp ? ' @ ' + d.shrinkTemp + ' °C' : ''}`, d.finishing, d.date]; })] }]);
   draw('');
 }
 
@@ -2326,11 +2343,23 @@ async function viewSpecEdit(id) {
 
     <section class="card"><h2>Other details</h2>
       <div class="grid4">
-        <label>Colour fastness<input data-d="fastness" value="${esc(d.fastness)}"></label>
-        <label>Shrinkage method<input data-d="shrinkMethod" list="shm" value="${esc(d.shrinkMethod)}"></label>
-        <label>Shrinkage (@ 50 °C)<input data-d="shrinkage" value="${esc(d.shrinkage)}" placeholder="e.g. Max 5.0%"></label>
-        <label>Finishing route<input data-d="finishing" value="${esc(d.finishing)}"></label>
-      </div><datalist id="shm"><option value="AATCC 135"><option value="ISO 6330-5N"></datalist>
+      </div>
+      <h3>Colour fastness</h3>
+      <div class="grid4">
+        <label>Standard<select data-fx="fastPick">${[['ISO Standard', 'ISO Standard'], ['AATCC Standard', 'AATCC Standard'], ['specific', 'Specific CF test methods…'], ['manual', 'Manual entry']].map(([v, l]) => `<option value="${v}" ${d.fastPick === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        <label class="span3">Colour fastness on the sheet<input data-d="fastness" value="${esc(d.fastness)}" placeholder="type here for anything else"></label>
+      </div>
+      ${d.fastPick === 'specific' ? `<div class="checks cfpick">${cfMethods().map(m => `<label class="chk mchk"><input type="checkbox" data-cf="${esc(m.code)}" ${d.fastCodes.includes(m.code) ? 'checked' : ''}><span><b>${esc(m.title)}</b> <small>[${esc(m.method)}]</small></span></label>`).join('')}</div>` : ''}
+      <h3 class="mt">Shrinkage</h3>
+      <div class="grid4">
+        <label>Test method<select data-fx="shrinkPick"><option value="">Manual entry</option>${shrinkMethods().map(m => `<option value="${esc(m.code)}" ${d.shrinkMethod === m.method ? 'selected' : ''}>${esc(m.title)} [${esc(m.method)}]</option>`).join('')}</select></label>
+        <label>Method on the sheet<input data-d="shrinkMethod" value="${esc(d.shrinkMethod)}"></label>
+        <label>Wash temperature (°C)<input data-d="shrinkTemp" inputmode="decimal" value="${esc(d.shrinkTemp ?? '')}" placeholder="e.g. 50"></label>
+        <label>Shrinkage requirement<input data-d="shrinkage" value="${esc(d.shrinkage)}" placeholder="e.g. -5.0% to +5.0%"></label>
+      </div>
+      <h3 class="mt">Finishing route</h3>
+      <div class="checks finpick">${FINISH_ROUTES.map(r => `<label class="chk inline"><input type="checkbox" data-fin="${esc(r)}" ${d.finPick.includes(r) ? 'checked' : ''}> ${esc(r)}</label>`).join('')}</div>
+      <label>Finishing route on the sheet<input data-d="finishing" value="${esc(d.finishing)}" placeholder="tick above or type"></label>
       <h3 style="margin-top:1rem">Logo dimensions (optional)</h3>
       ${d.logo.map((l, i) => `<div class="condrow"><input data-lg="${i}" data-k="label" value="${esc(l.label)}"><input data-lg="${i}" data-k="value" value="${esc(l.value)}"><button class="link bad" data-lgdel="${i}">Remove</button></div>`).join('')}
       <button class="btn small" id="lgadd">+ Add logo dimension</button>
@@ -2436,6 +2465,19 @@ async function viewSpecEdit(id) {
     const el = e.target, v = el.type === 'checkbox' ? el.checked : el.value, ds = el.dataset; dirty = true;
     if (el.id === 'simg') return uploadImgs(el);
     if (ds.top) { sp[ds.top] = v; if (ds.top === 'ref_no') $('h1').textContent = v || 'New specification'; const f = $('#sfn'); if (f) f.textContent = specFileName(sp, d) + '.pdf'; return; }
+    if (ds.fx === 'fastPick') {
+      d.fastPick = v;
+      if (v === 'ISO Standard' || v === 'AATCC Standard') d.fastness = v;
+      else if (v === 'specific') { if (!d.fastCodes.length) d.fastCodes = cfMethods().filter(m => /ISO/i.test(m.method)).map(m => m.code); d.fastness = cfText(d); }
+      return redraw();
+    }
+    if (ds.cf) { d.fastCodes = el.checked ? [...new Set([...d.fastCodes, ds.cf])] : d.fastCodes.filter(c => c !== ds.cf); d.fastness = cfText(d); return redraw(); }
+    if (ds.fx === 'shrinkPick') {
+      const m = S.methods[v];
+      if (m) { d.shrinkMethod = m.method; const t = m.tests.find(x => /shrink/i.test(x.id + ' ' + x.name)); if (t) d.shrinkage = shrinkReqText(t) || d.shrinkage; }
+      return redraw();
+    }
+    if (ds.fin) { d.finPick = FINISH_ROUTES.filter(r => r === ds.fin ? el.checked : d.finPick.includes(r)); d.finishing = d.finPick.join(' + ') || 'None'; return redraw(); }
     if (ds.j) {
       d.joint[ds.j] = ds.j === 'length' ? (v === '' ? null : num(v)) : v;
       if (ds.j === 'item' && d.joint.packing && !jointPacks(v).includes(d.joint.packing)) d.joint.packing = jointPacks(v).length === 1 ? jointPacks(v)[0] : '';
@@ -2512,7 +2554,7 @@ async function viewSpecPrint(id) {
       <tr>${box('WEIGHT / 100 cm', d.weight.nominal ? `${esc(d.weight.nominal)} g &nbsp;&nbsp; ± ${esc(d.weight.tol)}%` : '')}${box('JOINTS', esc(d.joints) + (() => { const r = d.joint && jointRule(d.joint.item, d.joint.packing); return r && r.remarks && d.joints === jointText(d.joint) ? `<div class="spnote">${esc(r.remarks)}</div>` : ''; })())}</tr>
       <tr>${box('WARP YARN', lines(d.warp))}${box('WEFT YARN', lines(d.weft))}</tr>
       <tr>${box('ELASTANE', lines(d.elastane))}${box('COLOUR FASTNESS', esc(d.fastness))}</tr>
-      <tr>${box(`SHRINKAGE (@ 50 °C) [${esc(d.shrinkMethod)}]`, esc(d.shrinkage))}${box('FINISHING ROUTE', esc(d.finishing))}</tr>
+      <tr>${box(`SHRINKAGE${d.shrinkTemp ? ` (@ ${esc(d.shrinkTemp)} °C)` : ''} [${esc(d.shrinkMethod)}]`, esc(d.shrinkage))}${box('FINISHING ROUTE', esc(d.finishing))}</tr>
       ${d.logo.length ? `<tr><td colspan="2"><h4>Logo Dimensions</h4><table class="spc">${d.logo.map(l => `<tr><td><b>${esc(l.label)}</b></td><td>${esc(l.value)}</td></tr>`).join('')}</table></td></tr>` : ''}
       ${(sp.images || []).length ? `<tr><td colspan="2"><div class="spimgs">${sp.images.map(im => `<figure><img src="${esc(urls[im.path] || '')}" alt="">${im.caption ? `<figcaption>${esc(im.caption)}</figcaption>` : ''}</figure>`).join('')}</div></td></tr>` : ''}
       ${d.remarks ? `<tr><td colspan="2"><h4>Remarks</h4><div class="spv left">${lines(d.remarks)}</div></td></tr>` : ''}
@@ -2528,7 +2570,8 @@ const HELP = [
   { group: 'Daily work', items: [
     ['Receive a new sample', 'Menu → Receive sample → 1 Received from (stage) → 2 Sample details → 3 Test methods → Save & start testing', '#/new', 'receive'],
     ['Extra duty request', 'Receive sample → Extra Duty – Sample (Reference no. required) or Extra Duty – Production (Job and Reference no. required) → Weight per meter and Hand stretch are added → choose ASTM D4964, ISO 20932 or LTD 06 for stretch & recovery', '#/new', 'receive'],
-    ['Tape setting request', 'Receive sample → Tape Setting → Job, Reference and Machine number required → choose ASTM D4964 (±5% of claim) or ISO 20932 (±10 from claim)', '#/new', 'receive'],
+    ['Tape setting request', 'Receive sample → Tape Setting → Job, Reference and Machine number required → Weight per meter and Hand stretch ticked by default → choose ASTM D4964 (±5% of claim) or ISO 20932 (±10 from claim) → + Add more test methods if requested', '#/new', 'receive'],
+    ['Colour fastness, shrinkage and finishing on a specification', 'Specification → Other details: choose ISO / AATCC Standard or specific CF test methods; choose the shrinkage method and wash temperature; tick the finishing route. Every field can also be typed by hand', '#/specs', 'specs'],
     ['Claims taken from a specification', 'When the Reference no. and buyer match a specification, the claim weight, width, stretch and modulus are filled in by themselves. On the test sheet: “Take claims from specification”', '#/specs', ''],
     ['Rename a test (e.g. Modulus at 30% → 20%)', 'Test sheet → the pencil ✎ next to the test name', '#/', 'enter'],
     ['Find a sample', 'Samples → search box (report no., PO, reference, machine no., item, buyer)', '#/', ''],
