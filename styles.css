@@ -443,3 +443,8 @@ h1 { font-size: 1.6rem; }
 .fibrow { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto auto; gap: .4rem; align-items: center; max-width: 520px; }
 .fibbox .lbl { margin-bottom: 0; }
 .span3 { grid-column: 1 / -1; }
+.alert.info { background: #e8efff; color: #183a8c; font-weight: 500; }
+.mt { margin-top: 1rem; }
+#rgf label[hidden] { display: none !important; }
+/* phones: the action bar no longer floats over the page, so links such as “Remove method” can always be tapped */
+@media (max-width: 900px) { .actions-card { position: static; box-shadow: none; } }

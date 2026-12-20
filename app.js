@@ -63,11 +63,11 @@ function toast(msg, bad) {
 const errMsg = e => e?.message || e?.error_description || String(e);
 
 /* in-page dialog (browser pop-ups are blocked in some places) */
-function modal(inner, onOk) {
+function modal(inner, onOk, onOpen) {
   return new Promise(res => {
     const d = document.createElement('div'); d.className = 'modal';
     d.innerHTML = `<div class="mbox">${inner}<div class="actions"><button class="btn" data-x="0">Cancel</button><button class="btn primary" data-x="1">OK</button></div></div>`;
-    document.body.appendChild(d);
+    document.body.appendChild(d); if (onOpen) onOpen(d);
     (d.querySelector('input,select,textarea') || d.querySelector('[data-x="1"]')).focus();
     d.addEventListener('click', e => {
       const x = e.target.dataset?.x;
@@ -497,7 +497,7 @@ function demoApi() {
     async results(id) { return clone(Object.values(load().results[id] || {})); },
     async saveResult(r) {
       const d = load(), s = d.samples.find(x => x.id === r.sample_id);
-      if (['submitted', 'approved'].includes(s.status) && !can('reopen')) throw new Error('Results are locked');
+      if ((s.status === 'approved' && !can('reopen')) || (s.status === 'submitted' && !can('approve') && !can('reopen'))) throw new Error('Results are locked: the report is ' + s.status);
       (d.results[r.sample_id] = d.results[r.sample_id] || {})[r.test_id] = Object.assign({}, r, { updated_by: me?.id, updated_at: new Date().toISOString() });
       save(); return r;
     },
@@ -681,6 +681,7 @@ function setNav(h) {
 }
 
 const ICON = {
+  edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
   list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   chart: '<path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/>',
@@ -1011,8 +1012,10 @@ async function viewSample(id) {
   const dec = s.tests.gradeDecimal;
   const ensure = t => { if (!R[t.id]) R[t.id] = { sample_id: id, test_id: t.id, req: clone(t.req || {}), value: null, verdict: null, override: null, comment: '' }; return R[t.id]; };
   allRows(s).forEach(ensure);
-  const editable = OPEN.includes(s.status) && can('enter');
-  const editReq = editable && can('edit_req');
+  const approving = s.status === 'submitted' && can('approve');   // Head of Lab may correct anything before approving
+  const editable = (OPEN.includes(s.status) && can('enter')) || approving;
+  const editReq = editable && (can('edit_req') || approving);
+  const canReg = (OPEN.includes(s.status) && (can('receive') || can('edit_req'))) || approving;
   const st = STATUS[s.status];
   const findRow = tid => { for (const sec of s.tests.sections) { const i = sec.tests.findIndex(t => t.id === tid); if (i > -1) return { sec, i, t: sec.tests[i] }; } return {}; };
 
@@ -1086,6 +1089,8 @@ async function viewSample(id) {
       <dt>Due</dt><dd>${fmtDate(s.due_date)}</dd>
     </dl>
     ${s.notes ? `<p class="note">${esc(s.notes)}</p>` : ''}
+    ${canReg ? `<div class="fbtns"><button type="button" class="btn" data-act="editreg">${ic('edit')} Edit registration (details & test methods)</button></div>` : ''}
+    ${approving ? '<div class="alert info">Approval stage: you can still correct results, requirements, test names, test methods and registration details. Every change is saved and logged in the history.</div>' : ''}
     ${s.status === 'returned' && s.return_note ? `<div class="alert">Returned by Head of Lab: ${esc(s.return_note)}</div>` : ''}
     <div class="specbar">${s.tests.specApplied ? `${ic('ruler')} <span>Claims (${esc(s.tests.specApplied.fields.join(', '))}) from specification <a href="#/specp/${esc(s.tests.specApplied.id)}"><b>${esc(s.tests.specApplied.ref_no)}</b></a>${s.tests.specApplied.buyer ? ' · ' + esc(s.tests.specApplied.buyer) : ''} (${esc(s.tests.specApplied.status)})</span>` : `<span class="muted">${ic('ruler')} No specification linked</span>`}
       ${editable ? '<button type="button" class="btn small" data-act="specclaims">Take claims from specification</button>' : ''}</div>
@@ -1119,7 +1124,7 @@ async function viewSample(id) {
     drawActions(rows.length && done === rows.length, ov);
   };
   const drawActions = (complete, ov) => {
-    const key = `${complete}|${ov}|${OPEN.includes(s.status) ? 'open' : s.status}`, box = $('#acts');
+    const key = `${complete}|${ov}|${OPEN.includes(s.status) ? 'open' : s.status}`, box = $('#acts'); if (!box) return;
     if (box.dataset.k === key) return;   // unchanged: keep the buttons (a tap may be in progress)
     box.dataset.k = key;
     let h = '';
@@ -1130,7 +1135,7 @@ async function viewSample(id) {
       if (can('delete_req')) h += '<button class="btn bad" id="delreq">Delete request</button>';
     } else if (s.status === 'submitted') {
       h = can('approve')
-        ? `<button class="btn ok" id="approve">Approve report · ${esc(s.overall)}</button><button class="btn bad" id="ret">Return for correction</button>`
+        ? `<button class="btn ok" id="approve" ${complete ? '' : 'disabled'}>Approve report · ${esc(ov || s.overall)}</button><button class="btn bad" id="ret">Return for correction</button>`
         : `<span class="muted">Submitted by ${esc(who(s.tested_by))} on ${fmtDT(s.tested_at)} – waiting for the Head of the Laboratory.</span>`;
     } else if (s.status === 'approved') {
       h = `<span>Approved by <b>${esc(who(s.approved_by))}</b> on ${fmtDT(s.approved_at)}.</span>${can('reopen') ? '<button class="btn" id="reopen">Re-open</button>' : ''}`;
@@ -1148,7 +1153,11 @@ async function viewSample(id) {
       if (!reason) return;
       try { await API.deleteRequest(id, reason); toast(`Test request ${s.report_no} deleted`); location.hash = '#/'; } catch (er) { toast(errMsg(er), true); }
     });
-    $('#approve') && ($('#approve').onclick = async () => { if (await ask('Approve report ' + s.report_no + ' (' + s.overall + ')?')) await changeStatus({ status: 'approved' }, 'Approved', s.overall); });
+    $('#approve') && ($('#approve').onclick = async () => {
+      const o = ov || s.overall; if (!await ask('Approve report ' + s.report_no + ' (' + o + ')?')) return;
+      await flushAll();
+      await changeStatus({ status: 'approved', overall: o, remarks: $('#remarks').value, summary: summaryOf(s.tests.sections, R), tests: s.tests }, 'Approved', o);
+    });
     $('#ret') && ($('#ret').onclick = async () => { const n = await ask('What needs to be corrected?', true); if (n) await changeStatus({ status: 'returned', return_note: n }, 'Returned', n); });
     $('#reopen') && ($('#reopen').onclick = async () => { const n = await ask('Reason for re-opening?', true); if (n) await changeStatus({ status: 'testing' }, 'Re-opened', n); });
   };
@@ -1157,12 +1166,78 @@ async function viewSample(id) {
     catch (er) { toast(errMsg(er), true); }
   };
 
+  /* --- edit registration (back to the receiving step) --- */
+  const editRegistration = async () => {
+    const tape = s.stage === 'tape_setting';
+    const filter = m => (tape ? m.stage === 'tape_setting' : !m.stage);
+    const codesNow = new Set(s.tests.sections.map(x => x.code).filter(Boolean));
+    const stOpts = Object.entries(STAGES).filter(([k, v]) => tape ? v.tape : !v.tape).map(([k, v]) => `<option value="${k}" ${k === s.stage ? 'selected' : ''}>${esc(v.label)}</option>`).join('');
+    const fld = (n, label, v, x = '') => `<label id="rg-${n}">${label}<input name="${n}" value="${esc(v ?? '')}" ${x}></label>`;
+    const out = await modal(`<h3>Edit registration – ${esc(s.report_no)}</h3>
+      <p class="muted small">Change the receiving details or tick / untick test methods. Results of methods you keep stay as they are. The report number does not change.</p>
+      <form class="grid2" id="rgf">
+        <label>Stage<select name="stage">${stOpts}</select></label>
+        <label>Sample / Production<select name="sample_type">${['Sample', 'Production'].map(o => `<option ${s.sample_type === o ? 'selected' : ''}>${o}</option>`).join('')}</select></label>
+        ${fld('buyer_name', 'Buyer name', s.buyer_name)}${fld('customer_name', 'Customer name', s.customer_name)}
+        ${fld('sample_req_no', 'Sample request no.', s.sample_req_no)}${fld('job_po', 'Job / PO number', s.job_po)}
+        ${fld('reference_no', 'Reference number', s.reference_no)}${fld('machine_no', 'Machine number', s.machine_no)}
+        ${fld('item_description', 'Item description', s.item_description)}${fld('color', 'Color', s.color)}
+        <label>Priority<select name="priority">${['Normal', 'Urgent'].map(o => `<option ${s.priority === o ? 'selected' : ''}>${o}</option>`).join('')}</select></label>
+        ${fld('due_date', 'Due date', s.due_date ? String(s.due_date).slice(0, 10) : '', 'type="date"')}
+        <label class="span2">Notes<textarea name="notes" rows="2">${esc(s.notes || '')}</textarea></label>
+      </form>
+      <h3 class="mt">Test methods</h3><div class="mlist">${methodChecklist('rgm', filter, m => codesNow.has(m.code))}</div>`,
+      d => {
+        const f = d.querySelector('#rgf'), v = Object.fromEntries(new FormData(f)), st2 = STAGES[v.stage];
+        const need = [[st2.job === 'required', 'job_po', 'Job / PO number'], [st2.ref === 'required', 'reference_no', 'Reference number'], [!!st2.machine, 'machine_no', 'Machine number'], [!!st2.sreq, 'sample_req_no', 'Sample request no.']];
+        for (const [req, k, label] of need) if (req && !String(v[k] || '').trim()) { toast(label + ' is required for ' + st2.label, true); f.elements[k].focus(); return undefined; }
+        return { v, codes: [...d.querySelectorAll('input[name=rgm]:checked')].map(x => x.value) };
+      },
+      d => {   // show only the fields the chosen stage uses
+        const f = d.querySelector('#rgf');
+        const sync = () => { const st2 = STAGES[f.elements.stage.value];
+          d.querySelector('#rg-job_po').hidden = st2.job === 'none' && !f.elements.job_po.value; d.querySelector('#rg-machine_no').hidden = !st2.machine && !f.elements.machine_no.value;
+          d.querySelector('#rg-sample_req_no').hidden = !st2.sreq && !f.elements.sample_req_no.value; d.querySelector('#rg-customer_name').hidden = !!st2.extra && !f.elements.customer_name.value; };
+        f.elements.stage.onchange = sync; sync();
+      });
+    if (!out) return;
+    const { v, codes } = out, st2 = STAGES[v.stage];
+    const patch = {}, changes = [];
+    const LBL = { stage: 'Stage', sample_type: 'Sample / Production', buyer_name: 'Buyer', customer_name: 'Customer', sample_req_no: 'Sample request no.', job_po: 'Job / PO', reference_no: 'Reference', machine_no: 'Machine no.', item_description: 'Item', color: 'Color', priority: 'Priority', due_date: 'Due date', notes: 'Notes' };
+    Object.keys(LBL).forEach(k => {
+      let nv = String(v[k] ?? '').trim(); if (k === 'due_date' && !nv) nv = null;
+      if (k === 'job_po' && st2.job === 'none' && !nv) nv = null;
+      const ov2 = s[k] == null || s[k] === '' ? (k === 'due_date' ? null : '') : String(s[k]).slice(0, k === 'due_date' ? 10 : undefined);
+      if ((nv ?? '') !== (ov2 ?? '')) { patch[k] = nv === '' ? null : nv; changes.push(`${LBL[k]}: ${k === 'stage' ? STAGES[s[k]].label + ' → ' + st2.label : (ov2 || '—') + ' → ' + (nv || '—')}`); }
+    });
+    const removed = s.tests.sections.filter(x => x.code && filter(S.methods[x.code] || {}) && !codes.includes(x.code));
+    const added = codes.filter(c => !codesNow.has(c));
+    const withResults = removed.filter(x => x.tests.some(t => R[t.id] && R[t.id].value != null && R[t.id].value !== ''));
+    if (withResults.length && !await ask(`These test methods already have results that will be deleted: ${withResults.map(x => x.title).join(', ')}. Continue?`)) return;
+    if (!changes.length && !removed.length && !added.length) { toast('Nothing changed'); return; }
+    const tests = clone(s.tests), params = clone(s.params || {});
+    tests.sections = tests.sections.filter(x => !removed.some(r => r.id === x.id));
+    const used = new Set(tests.sections.map(x => x.id));
+    added.forEach(c => { const sc = snapMethod(S.methods[c], used); tests.sections.push(sc); sc.params.forEach(p => { if (p.def) (params[sc.id] = params[sc.id] || {})[p.key] = p.def; }); });
+    if (removed.length) changes.push('Removed: ' + removed.map(x => x.title).join(', '));
+    if (added.length) changes.push('Added: ' + added.map(c => S.methods[c]?.title || c).join(', '));
+    try {
+      await flushAll();
+      await API.updateSample(id, { ...patch, tests, params });
+      removed.forEach(x => x.tests.forEach(t => API.deleteResult(id, t.id).catch(() => { })));
+      await API.addEvent(id, approving ? 'Registration changed during approval' : 'Registration changed', changes.join(' · '));
+      toast('Registration updated'); viewSample(id);
+    } catch (er) { toast('Not saved: ' + errMsg(er), true); }
+  };
+
   /* --- saving --- */
   const timers = {}, pending = {};
   let started = s.status !== 'received';
   const markStarted = async () => { if (!started) { started = true; s.status = 'testing'; await API.updateSample(id, { status: 'testing' }); await API.addEvent(id, 'Testing started'); } };
+  let apLogged = false;
+  const apLog = () => { if (approving && !apLogged) { apLogged = true; API.addEvent(id, 'Changed during approval', 'Results / requirements corrected by ' + (S.profile?.full_name || '')).catch(() => { }); } };
   const doSave = async tid => {
-    const r = R[tid]; if (!r) return;
+    const r = R[tid]; if (!r) return; apLog();
     const sv = $('#sv-' + tid); if (sv) sv.textContent = 'Saving…';
     try {
       const out = await API.saveResult({ sample_id: id, test_id: tid, req: r.req, value: r.value, verdict: r.verdict, override: r.override || null, comment: r.comment || null });
@@ -1172,7 +1247,7 @@ async function viewSample(id) {
   };
   const save = tid => { clearTimeout(timers[tid]); pending[tid] = true; timers[tid] = setTimeout(() => { delete pending[tid]; doSave(tid); }, 600); };
   const later = (key, fn) => { clearTimeout(timers[key]); timers[key] = setTimeout(() => fn().catch(er => toast(errMsg(er), true)), 700); };
-  const saveTests = () => later('_tests', () => API.updateSample(id, { tests: s.tests }));
+  const saveTests = () => { apLog(); later('_tests', () => API.updateSample(id, { tests: s.tests })); };
   const flushAll = () => Promise.all(Object.keys(pending).map(tid => { clearTimeout(timers[tid]); delete pending[tid]; return doSave(tid); }));
 
   const recompute = tid => {
@@ -1276,12 +1351,17 @@ async function viewSample(id) {
       toast(`Claims (${r.fields.join(', ')}) taken from specification ${spec.ref_no}`); viewSample(id);
     }
     if (act === 'secedit') $('#se-' + secId).classList.toggle('open');
+    if (act === 'editreg') return editRegistration();
     if (act === 'remove') {
       const { sec: sc, i, t } = findRow(tid);
       if (!await ask(`Remove "${t.name}" from this report?`)) return;
-      sc.tests.splice(i, 1); delete R[tid];
+      const keep = clone(s.tests);
+      sc.tests.splice(i, 1);
       if (!sc.tests.length) s.tests.sections = s.tests.sections.filter(x => x !== sc);
-      await API.updateSample(id, { tests: s.tests }); API.deleteResult(id, tid).catch(() => { });
+      try { clearTimeout(timers[tid]); delete pending[tid]; await API.updateSample(id, { tests: s.tests }); }
+      catch (er) { s.tests = keep; toast('Not removed: ' + errMsg(er), true); viewSample(id); return; }
+      delete R[tid]; API.deleteResult(id, tid).catch(() => { }); apLog();
+      API.addEvent(id, 'Test removed', t.name).catch(() => { });
       redrawSecs(); toast('Test removed');
     }
     if (act === 'addtest') {
@@ -1293,15 +1373,21 @@ async function viewSample(id) {
     }
     if (act === 'delsec') {
       if (!await ask(`Remove the test method "${sec.title}" and all its results from this report?`)) return;
-      s.tests.sections = s.tests.sections.filter(x => x !== sec);
+      const left = s.tests.sections.filter(x => x !== sec);
+      try { sec.tests.forEach(t => { clearTimeout(timers[t.id]); delete pending[t.id]; }); await API.updateSample(id, { tests: { ...s.tests, sections: left } }); }
+      catch (er) { toast('Not removed: ' + errMsg(er), true); return; }
+      s.tests.sections = left; apLog();
       sec.tests.forEach(t => { delete R[t.id]; API.deleteResult(id, t.id).catch(() => { }); });
-      await API.updateSample(id, { tests: s.tests }); redrawSecs(); toast('Test method removed');
+      API.addEvent(id, 'Test method removed', sec.title).catch(() => { });
+      redrawSecs(); toast('Test method removed');
     }
     if (act === 'addmethod') {
       const codes = await pickMethods('Add test methods to ' + s.report_no, m => (s.stage === 'tape_setting' ? m.stage === 'tape_setting' : !m.stage)); if (!codes?.length) return;
       const used = new Set(s.tests.sections.map(x => x.id)); s.params = s.params || {};
       codes.forEach(c => { const sc = snapMethod(S.methods[c], used); s.tests.sections.push(sc); sc.tests.forEach(ensure); sc.params.forEach(p => { if (p.def) (s.params[sc.id] = s.params[sc.id] || {})[p.key] = p.def; }); });
-      await API.updateSample(id, { tests: s.tests, params: s.params }); redrawSecs(); toast(codes.length + ' test method' + (codes.length > 1 ? 's' : '') + ' added');
+      try { await API.updateSample(id, { tests: s.tests, params: s.params }); } catch (er) { toast('Not added: ' + errMsg(er), true); viewSample(id); return; }
+      apLog(); API.addEvent(id, 'Test method added', codes.map(c => S.methods[c]?.title || c).join(', ')).catch(() => { });
+      redrawSecs(); toast(codes.length + ' test method' + (codes.length > 1 ? 's' : '') + ' added');
     }
     if (act === 'addcond') {
       const label = await ask('Name of the condition (e.g. Water temperature, Cycles)', true); if (!label) return;
@@ -2442,6 +2528,8 @@ const HELP = [
     ['How report numbers are made', 'NAE + year (26) + SR / PR / ES / EP / TS (request type) + day of the year (001–366) + number that day (001…), e.g. NAE26PR353001', '#/', ''],
     ['Delete a test request', 'Test sheet → Delete request (bottom bar) → reason. Only before it is submitted for approval. The log is under Users & rights → Deleted test requests', '#/', 'delete_req'],
     ['E-signatures', 'Administrator: Users & rights → each person → Upload signature (a photo or scan of the signature, ideally on white or transparent). It prints on the test report: Tested by (technician), Checked by (supervisor), Approved by (head)', '#/users', 'users'],
+    ['Edit registration (go back to receiving)', 'Open the sample → Edit registration: change stage, buyer, numbers, item details and tick / untick test methods', '#/', 'edit_req'],
+    ['Correct results during approval', 'Head of Lab / Administrator: open a submitted report → change results, requirements, tests or registration, then Approve', '#/', 'approve'],
     ['Fiber analysis (AATCC TM20A)', 'Receive sample → + Add more test methods → FIBER CONTENT → Fiber Analysis: Quantitative. On the test sheet: Edit → Fiber claim (e.g. 78% Polyamide, 22% Elastane); single fiber ±0.0%, blended ±3.0% (editable). Enter the result % per fiber', '#/new', 'receive'],
     ['Sample request no.', 'Receive sample → Sample Room → Sample request no. (required). Shown on the test sheet and report, and used in the specification PDF name', '#/new', 'receive'],
     ['My name, password, sign out', 'Computer: your name at the bottom left. Phone: More', '#/account', ''],

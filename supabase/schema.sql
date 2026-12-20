@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 11
+--  Supabase database schema  –  version 12
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -176,20 +176,26 @@ alter table public.samples add column if not exists summary jsonb;   -- counts +
 
 alter table public.samples add column if not exists machine_no text;           -- tape setting
 alter table public.samples add column if not exists sample_req_no text;        -- Sample Room request no.
+-- Required numbers per stage (checked when a request is received, and when its stage or numbers are changed;
+-- older requests made before a field existed can still be edited):
+--   Sample Room: Sample request no.     Production Request, Extra Duty – Production: Job + Reference
+--   Extra Duty – Sample: Reference      Tape Setting: Job + Reference + Machine
 alter table public.samples drop constraint if exists samples_sreq_required;
-alter table public.samples add constraint samples_sreq_required check (
-  stage <> 'sample_room' or coalesce(sample_req_no,'') <> '') not valid;
-
--- Required numbers per stage:
---   Production Request, Extra Duty – Production: Job + Reference
---   Extra Duty – Sample: Reference          Tape Setting: Job + Reference + Machine
 alter table public.samples drop constraint if exists samples_job_ref_required;
-alter table public.samples add constraint samples_job_ref_required check (
-  (stage not in ('production','extra_duty_production','tape_setting') or (coalesce(job_po,'') <> '' and coalesce(reference_no,'') <> ''))
-  and (stage <> 'extra_duty_sample' or coalesce(reference_no,'') <> '')) not valid;
 alter table public.samples drop constraint if exists samples_machine_required;
-alter table public.samples add constraint samples_machine_required check (
-  stage <> 'tape_setting' or coalesce(machine_no,'') <> '') not valid;
+
+create or replace function public.samples_check_numbers(r public.samples)
+returns void language plpgsql as $$
+begin
+  if r.stage = 'sample_room' and coalesce(r.sample_req_no,'') = '' then
+    raise exception 'Sample request no. is required for Sample Room requests'; end if;
+  if r.stage in ('production','extra_duty_production','tape_setting') and coalesce(r.job_po,'') = '' then
+    raise exception 'Job / PO number is required for this stage'; end if;
+  if r.stage in ('production','extra_duty_production','tape_setting','extra_duty_sample') and coalesce(r.reference_no,'') = '' then
+    raise exception 'Reference number is required for this stage'; end if;
+  if r.stage = 'tape_setting' and coalesce(r.machine_no,'') = '' then
+    raise exception 'Machine number is required for Tape Setting'; end if;
+end $$;
 
 create index if not exists samples_status_idx on public.samples(status);
 create index if not exists samples_stage_idx  on public.samples(stage);
@@ -227,6 +233,7 @@ begin
     new.report_no := public.next_report_no(new.stage);
   end if;
   new.received_by := coalesce(new.received_by, auth.uid());
+  perform public.samples_check_numbers(new);
   return new;
 end $$;
 
@@ -239,6 +246,14 @@ returns trigger language plpgsql security definer set search_path = public as $$
 begin
   new.updated_at := now();
   if auth.uid() is null then return new; end if;   -- SQL Editor
+  if (new.stage, new.job_po, new.reference_no, new.machine_no, new.sample_req_no)
+     is distinct from (old.stage, old.job_po, old.reference_no, old.machine_no, old.sample_req_no) then
+    perform public.samples_check_numbers(new);    -- registration was edited
+  end if;
+  if old.status = 'submitted' and new.status = 'submitted' and new.tests is distinct from old.tests
+     and not (public.has_right('approve') or public.has_right('reopen')) then
+    raise exception 'Report % is waiting for approval – only the Head of the Laboratory can change it', old.report_no;
+  end if;
   if old.status = 'approved' and not public.has_right('reopen') then
     raise exception 'Report % is approved and locked', old.report_no;
   end if;
@@ -282,7 +297,9 @@ returns trigger language plpgsql security definer set search_path = public as $$
 declare st text;
 begin
   select status into st from public.samples where id = coalesce(new.sample_id, old.sample_id);
-  if st in ('submitted','approved') and auth.uid() is not null and not public.has_right('reopen') then
+  if auth.uid() is not null and (
+       (st = 'approved'  and not public.has_right('reopen'))
+    or (st = 'submitted' and not (public.has_right('approve') or public.has_right('reopen')))) then
     raise exception 'Results are locked: the report is %', st;
   end if;
   if tg_op <> 'DELETE' then
@@ -353,7 +370,7 @@ drop policy if exists "results read"  on public.test_results;
 drop policy if exists "results write" on public.test_results;
 create policy "results read"  on public.test_results for select to authenticated using (public.is_staff());
 create policy "results write" on public.test_results for all to authenticated
-  using (public.has_right('enter')) with check (public.has_right('enter'));
+  using (public.has_right('enter') or public.has_right('approve')) with check (public.has_right('enter') or public.has_right('approve'));
 
 drop policy if exists "events read"   on public.sample_events;
 drop policy if exists "events insert" on public.sample_events;
