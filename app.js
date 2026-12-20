@@ -25,7 +25,7 @@ const RIGHTS = [
 const ROLE_RIGHTS = {   // keep in step with role_default() in supabase/schema.sql
   technician: ['receive', 'enter', 'edit_req', 'delete_req'],
   supervisor: ['receive', 'enter', 'edit_req', 'delete_req', 'submit', 'reports', 'specs'],
-  head: ['receive', 'enter', 'edit_req', 'delete_req', 'submit', 'approve', 'formats', 'reports', 'specs'],
+  head: RIGHTS.map(r => r[0]),   // Head of Laboratory: full access, like the Administrator
   admin: RIGHTS.map(r => r[0]),
 };
 const KINDS = {
@@ -48,8 +48,10 @@ const fmtDT = d => (d ? new Date(d).toLocaleString('en-GB', { day: '2-digit', mo
 const uid = () => 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 const clone = o => JSON.parse(JSON.stringify(o));
 const who = id => (id && S.people[id]?.full_name) || '';
+const FULL_ACCESS = ['admin', 'head'];
 function hasRight(p, r) {
   if (!p || p.active === false) return false;
+  if (FULL_ACCESS.includes(p.role)) return true;           // Head of Laboratory and Administrator can do everything
   if (p.rights && r in p.rights) return !!p.rights[r];
   return (ROLE_RIGHTS[p.role] || []).includes(r);
 }
@@ -1525,9 +1527,8 @@ async function viewReport(id) {
     </table>
     ${(s.photos || []).length ? `<div class="rbox"><h3>Tested specimens</h3><div class="rphotos">${s.photos.map((p, i) => `<figure><img src="${esc(urls[p] || '')}"><figcaption>Specimen ${i + 1}</figcaption></figure>`).join('')}</div></div>` : ''}
     <div class="rbox"><h3>Remarks</h3><p>${esc(s.remarks || '—')}</p></div>
-    <div class="sign three">
+    <div class="sign">
       ${signBox('Tested by – Laboratory Technician', tech, s.tested_at, 'Signed electronically')}
-      ${signBox('Checked by – ' + (s.tests.testedBy || 'Laboratory Supervisor'), s.tested_by, s.tested_at, 'Submitted electronically')}
       ${signBox('Approved by – Head of the Laboratory', s.approved_by, s.approved_at, 'Approved electronically')}
     </div>
     <footer class="rfoot">The results relate only to the items tested. This report shall not be reproduced except in full without the written approval of the laboratory. · ${esc(s.report_no)} · Printed ${fmtDT(new Date())}</footer>
@@ -1919,9 +1920,9 @@ async function viewUsers() {
     <div class="grid3"><label>Name<input data-u="${p.id}" data-k="full_name" value="${esc(p.full_name)}"></label>
       <label>Role<select data-u="${p.id}" data-k="role">${Object.entries(ROLE_LABEL).map(([k, v]) => `<option value="${k}" ${p.role === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
       <label class="chk inline"><input type="checkbox" data-u="${p.id}" data-k="active" ${p.active !== false ? 'checked' : ''}> Active (can sign in)</label></div>
-    <div class="rights">${RIGHTS.map(([r, l]) => { const on = hasRight({ ...p, active: true }, r), custom = p.rights && r in p.rights;
-      return `<label class="rt-chip ${on ? 'on' : ''} ${custom ? 'custom' : ''}"><input type="checkbox" data-u="${p.id}" data-r="${r}" ${on ? 'checked' : ''}>${l}</label>`; }).join('')}</div>
-    ${p.rights && Object.keys(p.rights).length ? `<button class="link" data-reset="${p.id}">Reset to ${esc(ROLE_LABEL[p.role])} defaults</button>` : `<span class="muted small">Using ${esc(ROLE_LABEL[p.role])} defaults</span>`}
+    <div class="rights">${RIGHTS.map(([r, l]) => { const on = hasRight({ ...p, active: true }, r), custom = p.rights && r in p.rights, full = FULL_ACCESS.includes(p.role);
+      return `<label class="rt-chip ${on ? 'on' : ''} ${custom && !full ? 'custom' : ''}"><input type="checkbox" data-u="${p.id}" data-r="${r}" ${on ? 'checked' : ''} ${full ? 'disabled' : ''}>${l}</label>`; }).join('')}</div>
+    ${FULL_ACCESS.includes(p.role) ? `<span class="muted small">${esc(ROLE_LABEL[p.role])}: full access to everything</span>` : p.rights && Object.keys(p.rights).length ? `<button class="link" data-reset="${p.id}">Reset to ${esc(ROLE_LABEL[p.role])} defaults</button>` : `<span class="muted small">Using ${esc(ROLE_LABEL[p.role])} defaults</span>`}
   </div>`).join('')}</div>`);
   const upd = async (id, patch) => {
     try { const p = await API.updateProfile(id, patch); S.people[p.id] = p; if (p.id === S.profile.id) S.profile = p; toast('Saved'); viewUsers(); }
@@ -1951,8 +1952,8 @@ async function viewUsers() {
   const dels = await API.deletedRequests();
   $('#app').insertAdjacentHTML('beforeend', `<section class="card"><h2>Deleted test requests</h2>${dels.length ? `<div class="scroll"><table class="dtable"><thead><tr><th>Report no.</th><th>Stage</th><th>Reference</th><th>Buyer</th><th>Status then</th><th>Reason</th><th>Deleted by</th><th>When</th></tr></thead><tbody>
     ${dels.map(x => `<tr><td>${esc(x.report_no)}</td><td>${esc(STAGES[x.stage]?.label || x.stage)}</td><td>${esc(x.reference_no || '')}</td><td>${esc(x.buyer_name || '')}</td><td>${esc(STATUS[x.status]?.label || x.status)}</td><td style="white-space:normal">${esc(x.reason)}</td><td>${esc(who(x.deleted_by))}</td><td>${fmtDT(x.deleted_at)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No test requests have been deleted.</p>'}</section>`);
-  if (S.profile.role === 'admin') {
-    $('#app').insertAdjacentHTML('beforeend', `<section class="card danger"><h2>Clear data (administrator only)</h2>
+  if (FULL_ACCESS.includes(S.profile.role)) {
+    $('#app').insertAdjacentHTML('beforeend', `<section class="card danger"><h2>Clear data (Head of Laboratory / Administrator only)</h2>
       <p class="muted">Deletes for everyone and cannot be undone. Download the Excel files first if you want a copy (Samples → Excel, Specifications → Excel).</p>
       <div class="fbtns"><button class="btn bad" data-clear="reports">Delete all test reports</button><button class="btn bad" data-clear="specs">Delete all specifications</button></div>
       <p class="muted small">Test reports: all samples, results, photos and history; report numbering starts again at 001. Specifications: all sheets and their images. Buyers, test methods, covered yarn references and users stay.</p></section>`);
@@ -2616,7 +2617,7 @@ const HELP = [
     ['Delete all test reports or all specifications', 'Administrator account only: Menu → Users & rights → Clear data (bottom) → type DELETE', '#/users', 'users'],
     ['How report numbers are made', 'NAE + year (26) + SR / PR / ES / EP / TS (request type) + day of the year (001–366) + number that day (001…), e.g. NAE26PR353001', '#/', ''],
     ['Delete a test request', 'Test sheet → Delete request (bottom bar) → reason. Only before it is submitted for approval. The log is under Users & rights → Deleted test requests', '#/', 'delete_req'],
-    ['E-signatures', 'Administrator: Users & rights → each person → Upload signature (a photo or scan of the signature, ideally on white or transparent). It prints on the test report: Tested by (technician), Checked by (supervisor), Approved by (head)', '#/users', 'users'],
+    ['E-signatures', 'Administrator: Users & rights → each person → Upload signature (a photo or scan of the signature, ideally on white or transparent). It prints on the test report: Tested by (Laboratory Technician) and Approved by (Head of the Laboratory)', '#/users', 'users'],
     ['Edit registration (go back to receiving)', 'Open the sample → Edit registration: change stage, buyer, numbers, item details and tick / untick test methods', '#/', 'edit_req'],
     ['Correct results during approval', 'Head of Lab / Administrator: open a submitted report → change results, requirements, tests or registration, then Approve', '#/', 'approve'],
     ['Joint allowance on a specification', 'Specifications → open / new → Width, weight and picks → Joints: choose Product item and Packing method; the agreed rate is filled in. Specifications → Joint allowance shows the definitions and master table', '#/joints', ''],

@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 12
+--  Supabase database schema  –  version 13
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -50,7 +50,7 @@ create or replace function public.role_default(p_role text, p_right text)
 returns boolean language sql immutable as $$
   select case p_role
     when 'admin'      then true
-    when 'head'       then p_right in ('receive','enter','edit_req','delete_req','submit','approve','formats','reports','specs')
+    when 'head'       then true      -- Head of Laboratory: full access, like the Administrator
     when 'supervisor' then p_right in ('receive','enter','edit_req','delete_req','submit','reports','specs')
     when 'technician' then p_right in ('receive','enter','edit_req','delete_req')
     else false end;
@@ -60,7 +60,8 @@ $$;
 create or replace function public.has_right(p_right text)
 returns boolean language sql stable security definer set search_path = public as $$
   select coalesce((
-    select case when p.rights ? p_right then (p.rights->>p_right)::boolean
+    select case when p.role in ('admin','head') then true          -- always full access
+                when p.rights ? p_right then (p.rights->>p_right)::boolean
                 else public.role_default(p.role, p_right) end
     from public.profiles p where p.id = auth.uid() and p.active), false);
 $$;
@@ -364,7 +365,7 @@ create policy "samples read"   on public.samples for select to authenticated usi
 create policy "samples insert" on public.samples for insert to authenticated with check (public.has_right('receive'));
 create policy "samples update" on public.samples for update to authenticated
   using (public.has_right('enter') or public.has_right('submit') or public.has_right('approve'));
-create policy "samples delete" on public.samples for delete to authenticated using (public.has_role(array['admin']));
+create policy "samples delete" on public.samples for delete to authenticated using (public.has_role(array['admin','head']));
 
 drop policy if exists "results read"  on public.test_results;
 drop policy if exists "results write" on public.test_results;
@@ -487,8 +488,8 @@ create or replace function public.admin_clear(p_what text)
 returns integer language plpgsql security definer set search_path = public as $$
 declare n integer := 0;
 begin
-  if not public.has_role(array['admin']) then
-    raise exception 'Only the administrator account can clear data';
+  if not public.has_role(array['admin','head']) then
+    raise exception 'Only the Head of Laboratory or the Administrator can clear data';
   end if;
   if p_what = 'reports' then
     delete from public.samples where true;          -- results and history go with them
