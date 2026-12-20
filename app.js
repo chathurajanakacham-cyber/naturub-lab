@@ -105,6 +105,8 @@ const FIBER_SYN = { nylon: 'polyamide', polyamide: 'polyamide', pa: 'polyamide',
   polyester: 'polyester', pes: 'polyester', pet: 'polyester', rubber: 'elastodiene', elastodiene: 'elastodiene', 'natural rubber': 'elastodiene' };
 const fibKey = f => { const k = String(f || '').trim().toLowerCase().replace(/\s+/g, ' '); return FIBER_SYN[k] || k; };
 const fibList = v => (Array.isArray(v) ? v : []).filter(c => c && String(c.fiber || '').trim() && num(c.pct) !== null);
+const fiberTol = req => `SINGLE FIBER: ${(num(req.single) ?? 0).toFixed(1)}%\nBLENDED FIBER: +/-${(num(req.blend) ?? 3).toFixed(1)}%`;
+const sheetReqText = (t, req, dec) => (t.kind === 'fiber' ? fiberTol(req || {}) : reqText(t, req, dec));
 const fibText = (v, upper) => fibList(v).map(c => upper ? `${+c.pct}% ${String(c.fiber).toUpperCase()}` : `${+c.pct}% ${c.fiber}`).join(upper ? ' ' : ', ');
 function fiberCheck(req, val) {
   const res = fibList(val); if (!res.length) return null;
@@ -140,7 +142,7 @@ function reqText(row, req, dec) {
       return `Claim ${num(req.from) ?? 10} – ${num(req.claim) === null ? '____' : req.claim} ${row.unit || 'cm'} ± ${t === null ? '___' : t + ' ' + (row.unit || 'cm')}` + (L ? `  (stretched ${L.min} – ${L.max})` : '');
     }
     case 'text': return req.text ? `“${req.text}”` + (row.note ? ' – ' + row.note : '') : (row.note || '-');
-    case 'fiber': return `Single Fiber: ${(num(req.single) ?? 0).toFixed(1)}% · Blended Fiber: ±${(num(req.blend) ?? 3).toFixed(1)}% · Claim: ${fibText(req.claim, true) || '____'}`;
+    case 'fiber': return fiberTol(req) + `\nCLAIM FIBER: ${fibText(req.claim, true) || '____'}`;
     case 'claim': case 'pair': {
       if (row.kind === 'pair' && num(req.claim) === null && num(req.tol) === null) break;
       const t = effTol(req), unitTxt = req.tolType === '%' ? '%' : (row.unit && row.unit !== '%' ? ' ' + row.unit : '');
@@ -293,10 +295,7 @@ function reqFields(row, req, a, dec) {
     case 'text': return `<label class="span2">Required text (result must match)<input ${a} data-f="text" value="${esc(req.text ?? '')}" placeholder="e.g. No change"></label>`;
     case 'fiber': {
       const tols = inp('single', 'Single fiber ± (%)', req.single ?? 0) + inp('blend', 'Blended fibers ± (%)', req.blend ?? 3);
-      if (!/data-t=/.test(a)) return tols + '<p class="muted small span2">The fiber claim is entered on each sample (or taken from its specification).</p>';
-      const rows = (Array.isArray(req.claim) && req.claim.length ? req.claim : [{ fiber: '', pct: null }]);
-      return tols + `<div class="span3 fibbox"><span class="lbl">Fiber claim</span>${rows.map((c, i) => `<div class="fibrow"><input ${a} data-fc="${i}" data-k="fiber" list="fibers" placeholder="Fiber" value="${esc(c.fiber ?? '')}"><input ${a} data-fc="${i}" data-k="pct" inputmode="decimal" placeholder="%" value="${esc(c.pct ?? '')}"><span>%</span><button type="button" class="link bad" ${a} data-act="fcdel" data-i="${i}">Remove</button></div>`).join('')}
-        <button type="button" class="btn small" ${a} data-act="fcadd">+ Add fiber</button></div>`;
+      return tols + '<p class="muted small span2">Default: single fiber 0.0 %, blended fibers +/-3.0 %. The claim fiber is entered on each sample.</p>';
     }
     case 'range': return inp('min', 'Min', req.min) + inp('max', 'Max', req.max);
     case 'min': return inp('min', 'Min', req.min);
@@ -1031,21 +1030,26 @@ async function viewSample(id) {
         const claim = Array.isArray(R[t.id].req?.claim) ? R[t.id].req.claim : [];
         const rows = Array.isArray(v) && v.length ? v : (claim.length ? claim.map(c => ({ fiber: c.fiber, pct: null })) : [{ fiber: '', pct: null }]);
         const tot = fibList(v).reduce((x, c) => x + num(c.pct), 0);
-        return `<div class="fibbox">${rows.map((c, i) => `<div class="fibrow"><input ${a} data-fv="${i}" data-k="fiber" list="fibers" placeholder="Fiber" value="${esc(c.fiber ?? '')}"><input ${a} data-fv="${i}" data-k="pct" inputmode="decimal" placeholder="Result %" class="big" value="${esc(c.pct ?? '')}"><span>%</span>${editable ? `<button type="button" class="link bad" data-act="fvdel" data-t="${t.id}" data-i="${i}">Remove</button>` : ''}</div>`).join('')}
-          <div class="row-between">${editable ? `<button type="button" class="btn small" data-act="fvadd" data-t="${t.id}">+ Add fiber</button>` : '<span></span>'}<span class="muted small" id="ft-${t.id}">${tot ? 'Total ' + r3(tot) + '%' : ''}</span></div></div>`;
+        const crow = claim.length ? claim : [{ fiber: '', pct: null }];
+        const ctot = fibList(claim).reduce((x, c) => x + num(c.pct), 0);
+        return `<div class="fibgrid">
+          <div class="fibbox claimbox"><span class="lbl">Claim fiber <small class="muted">(as per item)</small></span>${crow.map((c, i) => `<div class="fibrow"><input ${a} data-fc="${i}" data-k="fiber" list="fibers" placeholder="Fiber e.g. Polyamide" value="${esc(c.fiber ?? '')}"><input ${a} data-fc="${i}" data-k="pct" inputmode="decimal" placeholder="Claim %" value="${esc(c.pct ?? '')}"><span>%</span>${editable ? `<button type="button" class="link bad" data-act="fcdel" data-t="${t.id}" data-i="${i}">Remove</button>` : ''}</div>`).join('')}
+            <div class="row-between">${editable ? `<button type="button" class="btn small" data-act="fcadd" data-t="${t.id}">+ Add claim fiber</button>` : '<span></span>'}<span class="muted small" id="fct-${t.id}">${ctot ? 'Total ' + r3(ctot) + '%' : ''}</span></div></div>
+          <div class="fibbox"><span class="lbl">Result fiber</span>${rows.map((c, i) => `<div class="fibrow"><input ${a} data-fv="${i}" data-k="fiber" list="fibers" placeholder="Fiber" value="${esc(c.fiber ?? '')}"><input ${a} data-fv="${i}" data-k="pct" inputmode="decimal" placeholder="Result %" class="big" value="${esc(c.pct ?? '')}"><span>%</span>${editable ? `<button type="button" class="link bad" data-act="fvdel" data-t="${t.id}" data-i="${i}">Remove</button>` : ''}</div>`).join('')}
+            <div class="row-between">${editable ? `<button type="button" class="btn small" data-act="fvadd" data-t="${t.id}">+ Add result fiber</button>` : '<span></span>'}<span class="muted small" id="ft-${t.id}">${tot ? 'Total ' + r3(tot) + '%' : ''}</span></div></div></div>`;
       }
       case 'pair': return `<div class="pair"><input ${a} data-v="0" inputmode="decimal" placeholder="from" value="${esc(Array.isArray(v) ? v[0] ?? '' : '')}"><span>–</span><input ${a} data-v="1" inputmode="decimal" placeholder="to (optional)" value="${esc(Array.isArray(v) ? v[1] ?? '' : '')}"><em>${esc(t.unit)}</em></div>`;
       case 'data': return `<div class="unitin"><input ${a} data-v="v" class="big" placeholder="Result" value="${esc(v ?? '')}"><em>${esc(t.unit)}</em></div>`;
       default: return `<div class="unitin"><input ${a} data-v="v" class="big" inputmode="decimal" placeholder="Result" value="${esc(v ?? '')}"><em>${esc(t.unit)}</em></div>`;
     }
   };
-  const needReq = t => (['claim'].includes(t.kind) && num(R[t.id].req?.claim) === null && (effTol(R[t.id].req) !== null || R[t.id].req?.auto)) || (t.kind === 'hand' && num(R[t.id].req?.claim) === null) || (t.kind === 'fiber' && !fibList(R[t.id].req?.claim).length);
+  const needReq = t => (['claim'].includes(t.kind) && num(R[t.id].req?.claim) === null && (effTol(R[t.id].req) !== null || R[t.id].req?.auto)) || (t.kind === 'hand' && num(R[t.id].req?.claim) === null);
   const testRow = t => {
     const r = R[t.id], fv = finalVerdict(r), hasReq = !['eval', 'data'].includes(t.kind);
     return `<div class="trow" id="row-${t.id}">
       <div class="thead"><div><b id="nm-${t.id}">${esc(t.name)}</b>${editable ? ` <button type="button" class="iconbtn" data-act="rename" data-t="${t.id}" title="Rename this test" aria-label="Rename ${esc(t.name)}">✎</button>` : ''} <small id="mt-${t.id}">[${esc(t.method)}]${t.unit ? ' (' + esc(t.unit) + ')' : ''}</small></div>
         <span class="v ${fv ? 'v-' + fv : 'v-none'}" id="vd-${t.id}">${fv || '—'}</span></div>
-      <div class="req"><span class="muted">Requirement</span> <span id="rq-${t.id}">${esc(reqText(t, r.req, dec))}</span>
+      <div class="req"><span class="muted">Requirement</span> <span id="rq-${t.id}" class="rqtext">${esc(sheetReqText(t, r.req, dec))}</span>
         ${editReq ? `<button type="button" class="link" data-act="edit" data-t="${t.id}">Edit</button><button type="button" class="link bad" data-act="remove" data-t="${t.id}">Remove</button>` : ''}</div>
       ${editReq ? `<div class="reqed ${needReq(t) ? 'open' : ''}" id="re-${t.id}">
         ${hasReq ? `<div class="grid3">${reqFields(t, r.req, `data-t="${t.id}"`, dec)}</div>` : ''}
@@ -1253,7 +1257,7 @@ async function viewSample(id) {
   const recompute = tid => {
     const { t } = findRow(tid), r = R[tid]; if (!t) return;
     r.verdict = evaluate(t, r.req, r.value);
-    $('#rq-' + tid).textContent = reqText(t, r.req, dec);
+    $('#rq-' + tid).textContent = sheetReqText(t, r.req, dec);
     const fv = finalVerdict(r), el = $('#vd-' + tid);
     el.textContent = fv || '—'; el.className = 'v ' + (fv ? 'v-' + fv : 'v-none');
     progress();
@@ -1282,9 +1286,10 @@ async function viewSample(id) {
         return Object.keys(m).sort((p, q) => p - q).map(i => ({ fiber: m[i].fiber || '', pct: m[i].pct ?? null })); };
       if (el.dataset.fv !== undefined) { rf.value = readRows(`#row-${tid} .val [data-fv]`); const tot = fibList(rf.value).reduce((x, c) => x + num(c.pct), 0); const ft = $('#ft-' + tid); if (ft) ft.textContent = tot ? 'Total ' + r3(tot) + '%' : ''; }
       else {
-        rf.req = { ...rf.req, claim: readRows(`#re-${tid} [data-fc]`) };
+        rf.req = { ...rf.req, claim: readRows(`#row-${tid} .val [data-fc]`) };
+        const ct = fibList(rf.req.claim).reduce((x, c) => x + num(c.pct), 0), fct = $('#fct-' + tid); if (fct) fct.textContent = ct ? 'Total ' + r3(ct) + '%' : '';
         const vbox = $(`#row-${tid} .val`), fr = findRow(tid);   // fill the result rows with the claimed fibers while no result is entered
-        if (e.type === 'change' && vbox && fr.t && !fibList(rf.value).length && !$$(`#row-${tid} .val [data-fv]`).some(x => x.value.trim() && x.dataset.k === 'pct')) { rf.value = null; vbox.innerHTML = valueInput(fr.t); }
+        if (e.type === 'change' && el.dataset.k === 'fiber' && vbox && fr.t && !$$(`#row-${tid} .val [data-fv]`).some(x => x.value.trim() && x.dataset.k === 'pct')) { rf.value = null; const y = window.scrollY; vbox.innerHTML = valueInput(fr.t); window.scrollTo(0, y); }
       }
       if (e.type === 'change' || el.dataset.k === 'pct') { recompute(tid); save(tid); }
       return;
@@ -1322,13 +1327,15 @@ async function viewSample(id) {
     if (act === 'edit') $('#re-' + tid).classList.toggle('open');
     if (['fcadd', 'fcdel', 'fvadd', 'fvdel'].includes(act)) {
       const rf = R[tid], i = +b.dataset.i;
-      if (act === 'fcadd') rf.req = { ...rf.req, claim: [...(rf.req.claim || []), { fiber: '', pct: null }] };
-      if (act === 'fcdel') rf.req = { ...rf.req, claim: (rf.req.claim || []).filter((_, j) => j !== i) };
+      const shownC = $$(`#row-${tid} .val [data-fc]`).reduce((m, x) => { (m[x.dataset.fc] = m[x.dataset.fc] || {})[x.dataset.k] = x.dataset.k === 'pct' ? num(x.value) : x.value.trim(); return m; }, {});
+      const curC = Object.keys(shownC).sort((p, q) => p - q).map(k => ({ fiber: shownC[k].fiber || '', pct: shownC[k].pct ?? null }));
+      if (act === 'fcadd') rf.req = { ...rf.req, claim: [...curC, { fiber: '', pct: null }] };
+      if (act === 'fcdel') rf.req = { ...rf.req, claim: curC.filter((_, j) => j !== i) };
       const shown = $$(`#row-${tid} .val [data-fv]`).reduce((m, x) => { (m[x.dataset.fv] = m[x.dataset.fv] || {})[x.dataset.k] = x.dataset.k === 'pct' ? num(x.value) : x.value.trim(); return m; }, {});
       const cur = Object.keys(shown).sort((p, q) => p - q).map(k => ({ fiber: shown[k].fiber || '', pct: shown[k].pct ?? null }));
       if (act === 'fvadd') rf.value = [...cur, { fiber: '', pct: null }];
       if (act === 'fvdel') rf.value = cur.filter((_, j) => j !== i);
-      redrawRow(tid); save(tid); return;
+      const wasOpen = $('#re-' + tid)?.classList.contains('open'); redrawRow(tid); if (!wasOpen) $('#re-' + tid)?.classList.remove('open'); save(tid); return;
     }
     if (act === 'rename') {
       const { t } = findRow(tid);
@@ -2530,7 +2537,7 @@ const HELP = [
     ['E-signatures', 'Administrator: Users & rights → each person → Upload signature (a photo or scan of the signature, ideally on white or transparent). It prints on the test report: Tested by (technician), Checked by (supervisor), Approved by (head)', '#/users', 'users'],
     ['Edit registration (go back to receiving)', 'Open the sample → Edit registration: change stage, buyer, numbers, item details and tick / untick test methods', '#/', 'edit_req'],
     ['Correct results during approval', 'Head of Lab / Administrator: open a submitted report → change results, requirements, tests or registration, then Approve', '#/', 'approve'],
-    ['Fiber analysis (AATCC TM20A)', 'Receive sample → + Add more test methods → FIBER CONTENT → Fiber Analysis: Quantitative. On the test sheet: Edit → Fiber claim (e.g. 78% Polyamide, 22% Elastane); single fiber ±0.0%, blended ±3.0% (editable). Enter the result % per fiber', '#/new', 'receive'],
+    ['Fiber analysis (AATCC TM20A)', 'Receive sample → + Add more test methods → FIBER CONTENT → Fiber Analysis: Quantitative. Requirement SINGLE FIBER 0.0% / BLENDED FIBER +/-3.0% (Edit to change). Enter the Claim fiber of the item (e.g. Polyamide 78, Elastane 22), then the Result fiber %', '#/new', 'receive'],
     ['Sample request no.', 'Receive sample → Sample Room → Sample request no. (required). Shown on the test sheet and report, and used in the specification PDF name', '#/new', 'receive'],
     ['My name, password, sign out', 'Computer: your name at the bottom left. Phone: More', '#/account', ''],
   ] },

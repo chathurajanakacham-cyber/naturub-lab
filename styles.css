@@ -448,3 +448,7 @@ h1 { font-size: 1.6rem; }
 #rgf label[hidden] { display: none !important; }
 /* phones: the action bar no longer floats over the page, so links such as “Remove method” can always be tapped */
 @media (max-width: 900px) { .actions-card { position: static; box-shadow: none; } }
+.rqtext, .rt td { white-space: pre-line; }
+.rqtext { display: inline-block; vertical-align: top; font-weight: 600; }
+.fibgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: .8rem 1.4rem; }
+.fibbox.claimbox { background: #f5f8ff; border: 1px solid #dfe7fb; border-radius: 12px; padding: .6rem .7rem; }
