@@ -452,3 +452,10 @@ h1 { font-size: 1.6rem; }
 .rqtext { display: inline-block; vertical-align: top; font-weight: 600; }
 .fibgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: .8rem 1.4rem; }
 .fibbox.claimbox { background: #f5f8ff; border: 1px solid #dfe7fb; border-radius: 12px; padding: .6rem .7rem; }
+.jtable tr.grp td { background: var(--navy, #0b1f5c); color: #fff; font-weight: 700; letter-spacing: .04em; font-size: .8rem; }
+.jdefs th { width: 9rem; text-align: left; vertical-align: top; }
+.jmodal { max-height: 70vh; overflow: auto; }
+.mbox:has(.jmodal) { max-width: 900px; }
+.spnote { font-size: .78em; color: #555; margin-top: 3px; }
+h3 .link { font-size: .85rem; margin-left: .5rem; }
+.jdefs td, .jtable td { white-space: normal; } .jtable td:nth-child(5) { min-width: 14rem; }

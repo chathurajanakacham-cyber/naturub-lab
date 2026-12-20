@@ -659,6 +659,7 @@ const routes = [
   [/^#\/users$/, viewUsers],
   [/^#\/account$/, viewAccount],
   [/^#\/help$/, viewHelp],
+  [/^#\/joints$/, viewJoints],
   [/^#\/specs$/, viewSpecs],
   [/^#\/spec\/([\w-]+)$/, viewSpecEdit],
   [/^#\/specp\/([\w-]+)$/, viewSpecPrint],
@@ -2121,6 +2122,7 @@ function specMigrate(d) {
 function specData(raw) {
   const d = { ...specDefault(), ...(raw || {}) };
   if (!d.stretch && (d.modulus || d.extension)) specMigrate(d);
+  if (!d.joint) d.joint = { item: '', packing: '', length: null };
   if (!d.stretch) d.stretch = S.methods.STRETCH_ASTM ? stretchFromMethod(S.methods.STRETCH_ASTM) : { code: '', method: '', title: '', load: '', unit: 'lbf', lines: [] };
   return d;
 }
@@ -2133,7 +2135,7 @@ function specDefault() {
     weight: { nominal: null, tol: 5 }, picks: '',
     sampleReq: '', sampleId: '',
     composition: [], yarns: [{ role: 'Warp', desc: '', material: 'Nylon', weight: null }, { role: 'Weft', desc: '', material: 'Nylon', weight: null }, { role: 'Elastane', desc: '', material: 'Spandex', weight: null }],
-    warp: '', weft: '', elastane: '', joints: '', fastness: 'ISO Standard',
+    warp: '', weft: '', elastane: '', joints: '', joint: { item: '', packing: '', length: null }, fastness: 'ISO Standard',
     shrinkMethod: 'AATCC 135', shrinkage: '', finishing: 'None', logo: [], remarks: '',
     date: new Date().toISOString().slice(0, 10), decimals: 0,
   };
@@ -2161,6 +2163,27 @@ function calcComposition(yarns, decimals = 0) {
   [...lines].sort((a, b) => b.rem - a.rem).forEach(x => { if (left > 0) { x.pct = rN(x.pct + 1 / f, decimals); left--; } });
   return { lines: lines.map(({ fiber, pct, exact }) => ({ fiber, pct, exact: rN(exact, 2) })), sum: rN(sum, 4), missing };
 }
+/* ---- joint allowance (master table in templates.js → JOINTS) ---- */
+const jointItems = () => [...new Set(window.LAB.JOINTS.rules.map(r => r.item))];
+const jointPacks = item => { const rs = window.LAB.JOINTS.rules.filter(r => r.item === item); return rs.some(r => r.packs === '*') ? window.LAB.PACKINGS : window.LAB.PACKINGS.filter(p => rs.some(r => r.packs.includes(p))); };
+const jointRule = (item, pack) => window.LAB.JOINTS.rules.find(r => r.item === item && (r.packs === '*' || r.packs.includes(pack))) || null;
+const jointRateText = r => (r.per === 'roll' ? `${r.rate} joints / roll (${r.rollLen} m roll)` : `${r.rate}% (${r.rate} joints per 100 m)`);
+function jointText(j) {
+  const r = j && jointRule(j.item, j.packing); if (!r) return '';
+  const L = num(j.length);
+  if (r.per === 'roll') return `${j.item} · ${j.packing} : ${jointRateText(r)} – max ${r.rate} joints in any one roll`;   // fixed per roll, not per 100 m
+  const max = L ? Math.floor(r.rate * L / 100) : null;
+  return `${j.item} · ${j.packing} : ${jointRateText(r)}` + (max !== null ? ` – max ${max} joint${max === 1 ? '' : 's'} per packed unit of ${L} m` : '');
+}
+const jointTableHtml = () => {
+  const J = window.LAB.JOINTS; let g = '';
+  return `<h3>Definitions</h3><table class="dtable jdefs"><tbody>${J.defs.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join('')}</tbody></table>
+    <h3 class="mt">Agreed joint allowance — master table</h3><div class="scroll"><table class="dtable jtable"><thead><tr><th>SL.</th><th>Product item</th><th>Packing method</th><th>Agreed rate</th><th>Remarks</th></tr></thead><tbody>
+    ${J.rules.map(r => `${r.group !== g ? `<tr class="grp"><td colspan="5">${esc(g = r.group)}</td></tr>` : ''}<tr><td>${r.sl}</td><td>${esc(r.item)}</td><td>${esc(r.packLabel || (r.packs === '*' ? 'All packing methods' : r.packs.join(' / ')))}</td><td><b>${r.per === 'roll' ? `${r.rate} joints / roll` : r.rate + '%'}</b></td><td>${esc(r.remarks || '—')}</td></tr>`).join('')}</tbody></table></div>`;
+};
+async function viewJoints() {
+  page(`<div class="row-between"><h1>Joint allowance</h1><a class="link" href="#/specs">← Specifications</a></div><section class="card">${jointTableHtml()}</section>`);
+}
 const compText = c => (c || []).map(x => `${x.fiber} ${x.pct}%`).join(' / ');
 
 async function viewSpecs() {
@@ -2182,7 +2205,7 @@ async function viewSpecs() {
       catch (er) { toast(errMsg(er), true); }
     });
   };
-  page(`<div class="row-between"><h1>Specifications</h1><div class="fbtns"><a class="btn" href="#/yarns">${ic('flask')} Covered yarn refs</a><button class="btn" id="sxl">${ic('doc')} Excel</button>${edit ? '<a class="btn primary" href="#/spec/new">+ New specification</a>' : ''}</div></div>
+  page(`<div class="row-between"><h1>Specifications</h1><div class="fbtns"><a class="btn" href="#/yarns">${ic('flask')} Covered yarn refs</a><a class="btn" href="#/joints">${ic('ruler')} Joint allowance</a><button class="btn" id="sxl">${ic('doc')} Excel</button>${edit ? '<a class="btn primary" href="#/spec/new">+ New specification</a>' : ''}</div></div>
     <p class="muted">Specification sheets for elastic items. Open one to edit it, or press Print for the PDF.</p>
     <input id="sq" type="search" placeholder="Search reference no., description, buyer, fiber…" class="hsearch"><p class="muted small" id="scnt"></p>
     <div id="slist" class="flist"></div>`);
@@ -2240,8 +2263,16 @@ async function viewSpecEdit(id) {
         <label>Weight per 100 cm (g)<input data-p="weight.nominal" inputmode="decimal" value="${esc(d.weight.nominal ?? '')}"></label>
         <label>± Tolerance (%)<input data-p="weight.tol" inputmode="decimal" value="${esc(d.weight.tol ?? '')}"></label>
         <label>Finished ends per 1 cm (picks)<input data-d="picks" value="${esc(d.picks)}"></label>
-        <label>Joints<input data-d="joints" value="${esc(d.joints)}" placeholder="e.g. Lay Form : 3 joints for 100 Mtr"></label>
       </div>
+      <h3 class="mt">Joints <button type="button" class="link" id="jtab">Joint allowance table</button></h3>
+      <div class="grid4">
+        <label class="span2">Product item<select data-j="item"><option value="">— choose —</option>${['A — KNITTED', 'B — WOVEN / LOOM', 'C — JACQUARD', 'D — DYED'].map(gp => `<optgroup label="${esc(gp)}">${jointItems().filter(it => window.LAB.JOINTS.rules.find(r => r.item === it).group === gp).map(it => `<option ${d.joint.item === it ? 'selected' : ''}>${esc(it)}</option>`).join('')}</optgroup>`).join('')}</select></label>
+        <label>Packing method<select data-j="packing" ${d.joint.item ? '' : 'disabled'}><option value="">— choose —</option>${(d.joint.item ? jointPacks(d.joint.item) : window.LAB.PACKINGS).map(pk => `<option ${d.joint.packing === pk ? 'selected' : ''}>${esc(pk)}</option>`).join('')}</select></label>
+        <label>Packed unit length (m, optional)<input data-j="length" inputmode="decimal" value="${esc(d.joint.length ?? '')}" placeholder="e.g. 100"></label>
+      </div>
+      ${(() => { const r = jointRule(d.joint.item, d.joint.packing);
+        return d.joint.item && d.joint.packing ? (r ? `<p class="calcline">Agreed rate (SL ${r.sl}): <b>${esc(jointRateText(r))}</b>${r.remarks ? ` <span class="muted small">· ${esc(r.remarks)}</span>` : ''}</p>` : '<p class="warn small">No agreed rate in the master table for this item and packing – type the joints below.</p>') : ''; })()}
+      <label>Joints on the specification sheet<input data-d="joints" value="${esc(d.joints)}" placeholder="filled in from the product item and packing method"></label>
       <p class="calcline">Width <b>${esc(d.width.nominal ?? '—')} mm ± ${wt === null ? '—' : (+wt).toFixed(1)} mm</b> · Weight <b>${esc(d.weight.nominal ?? '—')} g ± ${esc(d.weight.tol ?? '—')}%</b>${num(d.weight.nominal) !== null && num(d.weight.tol) !== null ? ` (${rN(num(d.weight.nominal) * (1 - num(d.weight.tol) / 100), 3)} – ${rN(num(d.weight.nominal) * (1 + num(d.weight.tol) / 100), 3)} g)` : ''}</p>
     </section>
 
@@ -2405,6 +2436,13 @@ async function viewSpecEdit(id) {
     const el = e.target, v = el.type === 'checkbox' ? el.checked : el.value, ds = el.dataset; dirty = true;
     if (el.id === 'simg') return uploadImgs(el);
     if (ds.top) { sp[ds.top] = v; if (ds.top === 'ref_no') $('h1').textContent = v || 'New specification'; const f = $('#sfn'); if (f) f.textContent = specFileName(sp, d) + '.pdf'; return; }
+    if (ds.j) {
+      d.joint[ds.j] = ds.j === 'length' ? (v === '' ? null : num(v)) : v;
+      if (ds.j === 'item' && d.joint.packing && !jointPacks(v).includes(d.joint.packing)) d.joint.packing = jointPacks(v).length === 1 ? jointPacks(v)[0] : '';
+      if (ds.j === 'item' && !d.joint.packing && v && jointPacks(v).length === 1) d.joint.packing = jointPacks(v)[0];
+      const t = jointText(d.joint); if (t) d.joints = t;
+      return redraw();
+    }
     if (ds.d) { d[ds.d] = v; if (ds.d === 'sampleReq') { const f = $('#sfn'); if (f) f.textContent = specFileName(sp, d) + '.pdf'; } return; }
     if (el.id === 'impdf') return importPdf(el);
     if (ds.p) {
@@ -2424,6 +2462,7 @@ async function viewSpecEdit(id) {
   app.onclick = async e => {
     const b = e.target.closest('button'); if (!b) return;
     const ds = b.dataset;
+    if (b.id === 'jtab') { await modal(`<div class="jmodal">${jointTableHtml()}</div>`); return; }
     if (b.id === 'ssave') { if (await save()) { toast('Specification saved'); if (isNew) location.hash = '#/spec/' + sp.id; else draw(); } return; }
     if (b.id === 'sladdm') { const n = await ask('Modulus at what % extension?', true); if (n) { d.stretch.lines.push({ name: `Modulus at ${n.replace('%', '')}%`, unit: d.stretch.unit, kind: 'claim', nominal: null, tol: 25, tolType: '%' }); draw(); } }
     if (b.id === 'sladdr') { const n = await ask('Recovery after how long? (e.g. 30 secs, 1 min, 30 min)', true); if (n) { d.stretch.lines.push({ name: `Recovery – ${n}`, unit: '%', kind: 'min', min: 85 }); draw(); } }
@@ -2470,7 +2509,7 @@ async function viewSpecPrint(id) {
       <tr>${box('WOVEN/KNITTED (GAUGE)', esc(d.construction) + (d.gauge ? ' (' + esc(d.gauge) + ')' : ''))}${box('TOTAL WIDTH', d.width.nominal ? `${esc(d.width.nominal)} mm &nbsp; ± ${wt === null ? '' : (+wt).toFixed(1)} mm` : '')}</tr>
       <tr><td><h4>${modTitle}</h4><div class="spv left">${st.load ? `<div class="load">LOAD &nbsp; (${esc(st.load)} ${esc(st.unit)})</div>` : ''}${mtab}</div></td><td><h4>CONSTANT RATE OF EXTENSION [${esc(st.method)}]</h4><div class="spv">${etab}${otab}</div></td></tr>
       <tr>${box('COMPOSITION %', `<table class="spc">${(d.composition || []).map(c => `<tr><td>${esc(c.fiber)}</td><td>${esc(c.pct)}%</td></tr>`).join('')}</table>`)}${box('FINISHED ENDS PER 1cm [picks]', esc(d.picks))}</tr>
-      <tr>${box('WEIGHT / 100 cm', d.weight.nominal ? `${esc(d.weight.nominal)} g &nbsp;&nbsp; ± ${esc(d.weight.tol)}%` : '')}${box('JOINTS', esc(d.joints))}</tr>
+      <tr>${box('WEIGHT / 100 cm', d.weight.nominal ? `${esc(d.weight.nominal)} g &nbsp;&nbsp; ± ${esc(d.weight.tol)}%` : '')}${box('JOINTS', esc(d.joints) + (() => { const r = d.joint && jointRule(d.joint.item, d.joint.packing); return r && r.remarks && d.joints === jointText(d.joint) ? `<div class="spnote">${esc(r.remarks)}</div>` : ''; })())}</tr>
       <tr>${box('WARP YARN', lines(d.warp))}${box('WEFT YARN', lines(d.weft))}</tr>
       <tr>${box('ELASTANE', lines(d.elastane))}${box('COLOUR FASTNESS', esc(d.fastness))}</tr>
       <tr>${box(`SHRINKAGE (@ 50 °C) [${esc(d.shrinkMethod)}]`, esc(d.shrinkage))}${box('FINISHING ROUTE', esc(d.finishing))}</tr>
@@ -2537,6 +2576,7 @@ const HELP = [
     ['E-signatures', 'Administrator: Users & rights → each person → Upload signature (a photo or scan of the signature, ideally on white or transparent). It prints on the test report: Tested by (technician), Checked by (supervisor), Approved by (head)', '#/users', 'users'],
     ['Edit registration (go back to receiving)', 'Open the sample → Edit registration: change stage, buyer, numbers, item details and tick / untick test methods', '#/', 'edit_req'],
     ['Correct results during approval', 'Head of Lab / Administrator: open a submitted report → change results, requirements, tests or registration, then Approve', '#/', 'approve'],
+    ['Joint allowance on a specification', 'Specifications → open / new → Width, weight and picks → Joints: choose Product item and Packing method; the agreed rate is filled in. Specifications → Joint allowance shows the definitions and master table', '#/joints', ''],
     ['Fiber analysis (AATCC TM20A)', 'Receive sample → + Add more test methods → FIBER CONTENT → Fiber Analysis: Quantitative. Requirement SINGLE FIBER 0.0% / BLENDED FIBER +/-3.0% (Edit to change). Enter the Claim fiber of the item (e.g. Polyamide 78, Elastane 22), then the Result fiber %', '#/new', 'receive'],
     ['Sample request no.', 'Receive sample → Sample Room → Sample request no. (required). Shown on the test sheet and report, and used in the specification PDF name', '#/new', 'receive'],
     ['My name, password, sign out', 'Computer: your name at the bottom left. Phone: More', '#/account', ''],
