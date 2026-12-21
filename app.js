@@ -132,6 +132,7 @@ function limits(row, req) {
   if (c === null || t === null) return null;
   return req.tolType === '%' ? { min: r3(c * (1 - t / 100)), max: r3(c * (1 + t / 100)) } : { min: r3(c - t), max: r3(c + t) };
 }
+const sgn1 = (v, u) => (u === '%' ? (num(v) > 0 ? '+' : '') + num(v).toFixed(1) : sgn(v));   // shrinkage style: -5.0% to +5.0%
 const sgn = n => (n > 0 ? '+' + n : String(n));
 
 function reqText(row, req, dec) {
@@ -158,7 +159,7 @@ function reqText(row, req, dec) {
     }
     case 'range':
       if (num(req.min) !== null || num(req.max) !== null)
-        s = `${num(req.min) === null ? '___' : sgn(req.min) + u} to ${num(req.max) === null ? '___' : sgn(req.max) + u}`;
+        s = `${num(req.min) === null ? '___' : sgn1(req.min, u) + u} to ${num(req.max) === null ? '___' : sgn1(req.max, u) + u}`;
       break;
     case 'min': if (num(req.min) !== null) s = `Min ${req.min}${u}`; break;
     case 'max': if (num(req.max) !== null) s = `Max ${req.max}${u}`; break;
@@ -354,7 +355,7 @@ async function pickTest(section) {
 /* ------------------------------ data ------------------------------- */
 let sb = null;
 const API = DEMO ? demoApi() : supaApi();
-const LIST_COLS = 'id,report_no,stage,sample_type,template_code,buyer_name,customer_name,job_po,reference_no,machine_no,sample_req_no,item_description,color,priority,due_date,status,overall,summary,received_at,received_by,tested_at,tested_by,approved_at,approved_by';
+const LIST_COLS = 'id,report_no,retest_of,retest_of_id,stage,sample_type,template_code,buyer_name,customer_name,job_po,reference_no,machine_no,sample_req_no,item_description,color,priority,due_date,status,overall,summary,received_at,received_by,tested_at,tested_by,approved_at,approved_by';
 
 function supaApi() {
   const one = ({ data, error }) => { if (error) throw error; return data; };
@@ -650,7 +651,8 @@ async function loadFormats() {
 /* ----------------------------- routing ----------------------------- */
 const routes = [
   [/^#?\/?$/, viewDashboard],
-  [/^#\/new$/, viewReceive],
+  [/^#\/new$/, () => viewReceive()],
+  [/^#\/new\/retest\/([\w-]+)$/, id => viewReceive(id)],
   [/^#\/s\/([\w-]+)$/, viewSample],
   [/^#\/r\/([\w-]+)$/, viewReport],
   [/^#\/reports$/, viewReports],
@@ -816,7 +818,7 @@ async function viewDashboard() {
     const rows = list.filter(s =>
       (F.tab === 'all' || (F.tab === 'open' ? OPEN.includes(s.status) : s.status === F.tab)) &&
       (!F.stage || s.stage === F.stage) &&
-      (!q || [s.report_no, s.sample_req_no, s.job_po, s.reference_no, s.machine_no, s.item_description, s.buyer_name, s.customer_name, s.color].join(' ').toLowerCase().includes(q)));
+      (!q || [s.report_no, s.retest_of, s.sample_req_no, s.job_po, s.reference_no, s.machine_no, s.item_description, s.buyer_name, s.customer_name, s.color].join(' ').toLowerCase().includes(q)));
     $('#list').innerHTML = rows.length ? rows.slice(0, 200).map(card).join('') : '<div class="empty">No samples here.</div>';
     $('#cnt').textContent = rows.length + ' sample' + (rows.length === 1 ? '' : 's');
     $$('[data-stage]').forEach(b => b.classList.toggle('on', b.dataset.stage === F.stage));
@@ -862,12 +864,12 @@ function card(s) {
       ${s.priority === 'Urgent' ? '<span class="chip urgent">Urgent</span>' : ''}
       ${late ? '<span class="chip urgent">Overdue</span>' : ''}
       ${s.overall ? `<span class="v v-${s.overall}">${s.overall}</span>` : ''}</div>
-    <div class="muted small">${s.job_po ? 'Job ' + esc(s.job_po) + ' · ' : ''}${s.reference_no ? 'Ref ' + esc(s.reference_no) + ' · ' : ''}${s.sample_req_no ? 'Request ' + esc(s.sample_req_no) + ' · ' : ''}${s.machine_no ? 'Machine ' + esc(s.machine_no) + ' · ' : ''}${fmtDT(s.received_at)}${s.due_date ? ' · Due ' + fmtDate(s.due_date) : ''}</div>
+    <div class="muted small">${s.retest_of ? '<b class="rtag">Retest of ' + esc(s.retest_of) + '</b> · ' : ''}${s.job_po ? 'Job ' + esc(s.job_po) + ' · ' : ''}${s.reference_no ? 'Ref ' + esc(s.reference_no) + ' · ' : ''}${s.sample_req_no ? 'Request ' + esc(s.sample_req_no) + ' · ' : ''}${s.machine_no ? 'Machine ' + esc(s.machine_no) + ' · ' : ''}${fmtDT(s.received_at)}${s.due_date ? ' · Due ' + fmtDate(s.due_date) : ''}</div>
   </a>`;
 }
 
 function sampleCsvRows(list) {
-  const cols = ['report_no', 'sample_req_no', 'stage', 'sample_type', 'buyer_name', 'customer_name', 'job_po', 'reference_no', 'machine_no', 'item_description', 'color', 'priority', 'due_date', 'status', 'overall', 'received_at', 'tested_at', 'approved_at'];
+  const cols = ['report_no', 'retest_of', 'sample_req_no', 'stage', 'sample_type', 'buyer_name', 'customer_name', 'job_po', 'reference_no', 'machine_no', 'item_description', 'color', 'priority', 'due_date', 'status', 'overall', 'received_at', 'tested_at', 'approved_at'];
   return [cols, ...list.map(s => cols.map(c => (c === 'stage' ? STAGES[s.stage]?.label : s[c])))];
 }
 function downloadCsv(name, rows) {
@@ -879,12 +881,22 @@ function downloadCsv(name, rows) {
 }
 
 /* ------------------------- receive a sample ------------------------ */
-function viewReceive() {
+function viewReceive(retestId) {
   if (!can('receive')) { location.hash = '#/'; return; }
   const fmts = Object.values(S.formats).filter(f => f.active !== false && !f.stage);
   page(`
   <h1>Receive sample</h1>
   <form id="rf" class="form">
+    <section class="card">
+      <h2 class="step"><span>0</span>New test or retest?</h2>
+      <div class="stages"><label class="stagebtn"><input type="radio" name="kind" value="new" checked><span>New test</span></label><label class="stagebtn"><input type="radio" name="kind" value="retest"><span>Retest of a previous report</span></label></div>
+      <div id="rtwrap" hidden>
+        <div class="grid2"><label class="span2">Find the previous report (job no., reference, report no., buyer)<input id="rtq" type="search" placeholder="e.g. JOB-77 or NAE26PR354004"></label></div>
+        <div id="rtlist" class="mlist"></div>
+        <div id="rtsel"></div>
+      </div>
+      <div id="rthint"></div>
+    </section>
     <section class="card">
       <h2 class="step"><span>1</span>Received from</h2>
       <div class="stages">${Object.entries(STAGES).map(([k, v], i) => `<label class="stagebtn"><input type="radio" name="stage" value="${k}" ${i === 0 ? 'checked' : ''}><span class="stage-${k}">${v.label}</span></label>`).join('')}</div>
@@ -917,6 +929,55 @@ function viewReceive() {
   </form>`);
   const f = $('#rf');
   const curStage = () => f.querySelector('[name=stage]:checked').value;
+  /* ---- retest: link to a previous report ---- */
+  let prev = null, prevFails = null, allSamples = null;
+  const samplesOnce = async () => (allSamples = allSamples || (await API.listSamples()));
+  const isRetest = () => f.querySelector('[name=kind]:checked').value === 'retest';
+  const rtRow = s => `<label class="chk mchk"><input type="radio" name="rtpick" value="${s.id}" ${prev?.id === s.id ? 'checked' : ''}><span><b>${esc(s.report_no)}</b> ${s.overall ? `<span class="v v-${s.overall}">${s.overall}</span>` : ''} · ${esc(s.job_po ? 'Job ' + s.job_po : s.reference_no || '')} · ${esc(s.buyer_name || '')}<br><small class="muted">${esc(s.item_description || '')} · ${esc(STAGES[s.stage]?.label || '')} · ${esc(STATUS[s.status]?.label || s.status)} · ${fmtDate(s.received_at)}</small></span></label>`;
+  const drawRtList = async () => {
+    const q = $('#rtq').value.trim().toLowerCase(), list = await samplesOnce();
+    const hits = list.filter(s => !q || [s.report_no, s.job_po, s.reference_no, s.buyer_name, s.item_description, s.sample_req_no].join(' ').toLowerCase().includes(q)).slice(0, 25);
+    $('#rtlist').innerHTML = hits.map(rtRow).join('') || '<p class="muted">No report found.</p>';
+  };
+  const setVal = (n, v) => { if (f.elements[n] && v != null) f.elements[n].value = v; };
+  const choosePrev = async id => {
+    prev = await API.getSample(id);
+    const res = await API.results(id);
+    prevFails = new Set(res.filter(r => finalVerdict(r) === 'FAIL').map(r => r.test_id));
+    f.querySelector(`[name=stage][value="${prev.stage}"]`).checked = true;
+    if (S.formats[prev.template_code] && f.template_code.querySelector(`option[value="${prev.template_code}"]`)) f.template_code.value = prev.template_code;
+    drawStage();
+    ['buyer_name', 'customer_name', 'job_po', 'reference_no', 'sample_req_no', 'machine_no', 'item_description', 'color', 'sample_type'].forEach(k => setVal(k, prev[k]));
+    $('#rtsel').innerHTML = `<div class="alert info">Retest of <b>${esc(prev.report_no)}</b>${prev.overall ? ` (${prev.overall})` : ''}. The new report gets its own number and shows “Retest of ${esc(prev.report_no)}”.</div>
+      <div class="checks"><b class="catlbl full">Tests for the retest</b>
+        <label class="chk mchk"><input type="radio" name="rtmode" value="all" ${prevFails.size ? '' : 'checked'}><span><b>Same tests as ${esc(prev.report_no)}</b><br><small class="muted">${(prev.tests?.sections || []).length} test methods, same requirements and test names</small></span></label>
+        <label class="chk mchk"><input type="radio" name="rtmode" value="fail" ${prevFails.size ? 'checked' : 'disabled'}><span><b>Only the failed tests</b><br><small class="muted">${prevFails.size ? prevFails.size + ' failed result' + (prevFails.size > 1 ? 's' : '') : 'no failed results in that report'}</small></span></label>
+        <label class="chk mchk"><input type="radio" name="rtmode" value="choose"><span><b>Choose test methods below</b><br><small class="muted">as for a new test</small></span></label></div>`;
+    drawMode();
+  };
+  const drawMode = () => {
+    const m = isRetest() && prev ? (f.querySelector('[name=rtmode]:checked')?.value || 'all') : 'choose';
+    $('#tpick').closest('section').classList.toggle('dim', m !== 'choose');
+    $('#thint').textContent = m === 'all' ? `The tests of ${prev.report_no} are used (results are not copied). Choose “Choose test methods below” to change them.` : m === 'fail' ? `Only the failed tests of ${prev.report_no} are used.` : $('#thint').dataset.txt || $('#thint').textContent;
+    upd();
+  };
+  const drawKind = async () => {
+    const r = isRetest(); $('#rtwrap').hidden = !r; $('#rthint').hidden = r;
+    if (r) await drawRtList(); else { prev = null; $('#rtsel').innerHTML = ''; }
+    drawMode();
+  };
+  $$('[name=kind]', f).forEach(x => (x.onchange = drawKind));
+  $('#rtq').oninput = drawRtList;
+  f.addEventListener('change', e => { if (e.target.name === 'rtpick') choosePrev(e.target.value); if (e.target.name === 'rtmode') drawMode(); });
+  // typing a job / reference that was tested before offers a retest
+  const suggest = async () => {
+    if (isRetest()) return;
+    const job = f.job_po.value.trim().toLowerCase(), ref = f.reference_no.value.trim().toLowerCase(); if (!job && !ref) { $('#rthint').innerHTML = ''; return; }
+    const hits = (await samplesOnce()).filter(s => (job && (s.job_po || '').toLowerCase() === job) || (!job && ref && (s.reference_no || '').toLowerCase() === ref)).slice(0, 5);
+    $('#rthint').innerHTML = hits.length ? `<div class="alert info">${job ? 'Job ' + esc(f.job_po.value) : 'Reference ' + esc(f.reference_no.value)} was tested before: ${hits.map(s => `<button type="button" class="link" data-rt="${s.id}">${esc(s.report_no)}${s.overall ? ' (' + s.overall + ')' : ''}</button>`).join(', ')}. Click a report to receive this as a retest.</div>` : '';
+  };
+  f.job_po.addEventListener('change', suggest); f.reference_no.addEventListener('change', suggest);
+  $('#rthint').onclick = async e => { const b = e.target.closest('[data-rt]'); if (!b) return; f.querySelector('[name=kind][value=retest]').checked = true; await drawKind(); await choosePrev(b.dataset.rt); $('#rtlist').innerHTML = rtRow(prev); };
   const lines = mLines;
   // the buyer's own version of a method (its requirements), else the catalogue one
   const fromBuyer = t => code => t.sections.find(x => x.code === code) || S.methods[code];
@@ -958,6 +1019,7 @@ function viewReceive() {
       $('#xpick').innerHTML = methodChecklist('x', m => !m.stage);
       $('#xwrap').open = !t.sections.length;
     }
+    $('#thint').dataset.txt = $('#thint').textContent;
     upd();
   };
   const drawStage = () => {
@@ -973,11 +1035,18 @@ function viewReceive() {
     $('#sreqwrap').hidden = !st.sreq; f.sample_req_no.required = !!st.sreq;
     drawTests();
   };
-  const upd = () => { const n = $$('input[name=t]:checked, input[name=x]:checked, input[name=tp]:checked, input[name=td]:checked, input[name=sr]:checked:not([value=""]), .mchk.fixed input', f).length; $('#tcount').textContent = n + ' method' + (n === 1 ? '' : 's') + ' selected'; };
+  const rtSections = () => {   // the tests copied from the previous report
+    const m = isRetest() && prev ? (f.querySelector('[name=rtmode]:checked')?.value || 'all') : 'choose';
+    if (m === 'choose') return null;
+    const secs = clone(prev.tests?.sections || []);
+    return m === 'all' ? secs : secs.map(sc => ({ ...sc, tests: sc.tests.filter(t => prevFails.has(t.id)) })).filter(sc => sc.tests.length);
+  };
+  const upd = () => { const rs = rtSections(); const n = rs ? rs.length : $$('input[name=t]:checked, input[name=x]:checked, input[name=tp]:checked, input[name=td]:checked, input[name=sr]:checked:not([value=""]), .mchk.fixed input', f).length; $('#tcount').textContent = n + ' method' + (n === 1 ? '' : 's') + ' selected'; };
   f.addEventListener('change', e => { if (['t', 'x', 'tp', 'td', 'sr'].includes(e.target.name)) upd(); });
   f.template_code.onchange = drawTests;
   $$('[name=stage]', f).forEach(r => r.onchange = drawStage);
   drawStage();
+  if (retestId) { f.querySelector('[name=kind][value=retest]').checked = true; drawKind().then(() => choosePrev(retestId)).then(() => { $('#rtlist').innerHTML = rtRow(prev); }).catch(er => toast(errMsg(er), true)); }
 
   f.onsubmit = async e => {
     e.preventDefault();
@@ -987,8 +1056,11 @@ function viewReceive() {
     const chosen = st.tape ? [...fd.getAll('td'), ...(fd.get('sr') ? [fd.get('sr')] : []), ...fd.getAll('x')].map(c => S.methods[c]).filter(Boolean)
       : st.extra ? [...EXTRA.mandatory.map(fb), ...(fd.get('sr') ? [fb(fd.get('sr'))] : []), ...fd.getAll('x').map(c => S.methods[c])].filter(Boolean)
       : [...fd.getAll('t').map(i => t.sections[+i]), ...fd.getAll('x').map(c => S.methods[c])];
-    if (!chosen.length) return toast('Select at least one test method', true);
-    const used = new Set(), sections = chosen.map(m => snapMethod(m, used));
+    if (isRetest() && !prev) return toast('Choose the previous report for this retest', true);
+    const copied = rtSections();
+    if (!copied && !chosen.length) return toast('Select at least one test method', true);
+    const used = new Set(), sections = copied || chosen.map(m => snapMethod(m, used));
+    if (copied && !sections.length) return toast('No tests to retest', true);
     let specApplied = null;
     const spec = await findSpec(fd.get('reference_no'), fd.get('buyer_name'));
     if (spec) { const r = applySpecClaims(sections, spec, t => (t.req = t.req || {})); if (r.fields.length) specApplied = { id: spec.id, ref_no: spec.ref_no, buyer: spec.buyer || '', status: spec.status, fields: r.fields }; }
@@ -1003,9 +1075,13 @@ function viewReceive() {
         ...(st.sreq ? { sample_req_no: fd.get('sample_req_no') } : {}),
         reference_no: fd.get('reference_no'), item_description: fd.get('item_description'), color: fd.get('color'),
         priority: fd.get('priority'), due_date: fd.get('due_date') || null, notes: fd.get('notes'),
-        tests: { sections, testedBy: t.testedBy, gradeDecimal: !!t.gradeDecimal, style: t.style || '', formatLabel: t.label, specApplied }, params,
+        ...(prev ? { retest_of: prev.report_no, retest_of_id: prev.id } : {}),
+        tests: { sections, testedBy: t.testedBy, gradeDecimal: !!t.gradeDecimal, style: t.style || '', formatLabel: t.label, specApplied,
+          ...(prev ? { retest: { of: prev.report_no, id: prev.id, mode: f.querySelector('[name=rtmode]:checked')?.value || 'all' } } : {}) },
+        params: copied ? clone(prev.params || {}) : params,
       });
-      await API.addEvent(s.id, 'Received', st.label + (specApplied ? ` · claims from specification ${specApplied.ref_no}` : ''));
+      await API.addEvent(s.id, prev ? 'Received – retest' : 'Received', st.label + (prev ? ` · retest of ${prev.report_no}` : '') + (specApplied ? ` · claims from specification ${specApplied.ref_no}` : ''));
+      if (prev) API.addEvent(prev.id, 'Retest received', `New report ${s.report_no}`).catch(() => { });
       toast('Sample ' + s.report_no + ' received' + (specApplied ? ` – claims (${specApplied.fields.join(', ')}) taken from specification ${specApplied.ref_no}` : ''));
       location.hash = '#/s/' + s.id;
     } catch (er) { toast(errMsg(er), true); btn.disabled = false; }
@@ -1093,7 +1169,9 @@ async function viewSample(id) {
   <div class="card head">
     <div class="row-between"><div><span class="muted small">${esc(s.tests.formatLabel || S.formats[s.template_code]?.label || '')}</span><h1>${esc(s.report_no)}</h1></div><span class="badge ${st.cls}">${st.label}</span></div>
     <div class="chips"><span class="chip stage-${s.stage}">${esc(STAGES[s.stage].label)}</span><span class="chip">${esc(s.sample_type)}</span>
-      ${s.priority === 'Urgent' ? '<span class="chip urgent">Urgent</span>' : ''}${s.overall ? `<span class="v v-${s.overall}">${s.overall}</span>` : ''}</div>
+      ${s.priority === 'Urgent' ? '<span class="chip urgent">Urgent</span>' : ''}${s.retest_of ? '<span class="chip rtag">Retest</span>' : ''}${s.overall ? `<span class="v v-${s.overall}">${s.overall}</span>` : ''}</div>
+    ${s.retest_of ? `<div class="alert info">Retest of report <a href="#/s/${esc(s.retest_of_id || '')}"><b>${esc(s.retest_of)}</b></a></div>` : ''}
+    <div id="retests"></div>
     <dl class="info">
       <dt>Buyer</dt><dd>${esc(s.buyer_name)}</dd>${STAGES[s.stage].extra ? '' : `<dt>Customer</dt><dd>${esc(s.customer_name)}</dd>`}${STAGES[s.stage].machine || s.machine_no ? `<dt>Machine no.</dt><dd>${esc(s.machine_no)}</dd>` : ''}${STAGES[s.stage].sreq || s.sample_req_no ? `<dt>Sample request no.</dt><dd>${esc(s.sample_req_no)}</dd>` : ''}
       ${s.job_po || STAGES[s.stage].job !== 'none' ? `<dt>Job / PO</dt><dd>${esc(s.job_po)}</dd>` : ''}<dt>Reference</dt><dd>${esc(s.reference_no)}</dd>
@@ -1102,7 +1180,7 @@ async function viewSample(id) {
       <dt>Due</dt><dd>${fmtDate(s.due_date)}</dd>
     </dl>
     ${s.notes ? `<p class="note">${esc(s.notes)}</p>` : ''}
-    ${canReg ? `<div class="fbtns"><button type="button" class="btn" data-act="editreg">${ic('edit')} Edit registration (details & test methods)</button></div>` : ''}
+    <div class="fbtns">${canReg ? `<button type="button" class="btn" data-act="editreg">${ic('edit')} Edit registration (details & test methods)</button>` : ''}${can('receive') && s.status !== 'received' ? `<a class="btn" href="#/new/retest/${s.id}">${ic('plus')} Retest</a>` : ''}</div>
     ${approving ? '<div class="alert info">Approval stage: you can still correct results, requirements, test names, test methods and registration details. Every change is saved and logged in the history.</div>' : ''}
     ${s.status === 'returned' && s.return_note ? `<div class="alert">Returned by Head of Lab: ${esc(s.return_note)}</div>` : ''}
     <div class="specbar">${s.tests.specApplied ? `${ic('ruler')} <span>Claims (${esc(s.tests.specApplied.fields.join(', '))}) from specification <a href="#/specp/${esc(s.tests.specApplied.id)}"><b>${esc(s.tests.specApplied.ref_no)}</b></a>${s.tests.specApplied.buyer ? ' · ' + esc(s.tests.specApplied.buyer) : ''} (${esc(s.tests.specApplied.status)})</span>` : `<span class="muted">${ic('ruler')} No specification linked</span>`}
@@ -1124,6 +1202,8 @@ async function viewSample(id) {
   <section class="card actions-card" id="acts"></section>
   <section class="card"><h2>History</h2><ul class="hist">${ev.map(e => `<li><b>${esc(e.action)}</b>${e.note ? ' – ' + esc(e.note) : ''}<span class="muted small"> · ${fmtDT(e.created_at)} · ${esc(who(e.user_id))}</span></li>`).join('') || '<li class="muted">No history</li>'}</ul></section>
   `);
+  API.listSamples().then(all => { const r = all.filter(x => x.retest_of_id === id); const box = $('#retests');
+    if (box && r.length) box.innerHTML = `<div class="alert info">Retested in: ${r.map(x => `<a href="#/s/${x.id}"><b>${esc(x.report_no)}</b></a>${x.overall ? ' (' + x.overall + ')' : ''}`).join(', ')}</div>`; }).catch(() => { });
 
   const redrawSecs = () => { const y = window.scrollY; $('#secs').innerHTML = s.tests.sections.map(secHtml).join(''); window.scrollTo(0, y); progress(); };
 
@@ -1501,10 +1581,10 @@ async function viewReport(id) {
       <div class="rco"><h1>${esc(CFG.COMPANY)}</h1><p>${esc(CFG.COMPANY_LINE)}</p></div>
       <table class="rdoc"><tr><th>Doc No</th><td>${esc(CFG.DOC_NO)}</td></tr><tr><th>Issue date</th><td>${esc(CFG.ISSUE_DATE || '—')}</td></tr><tr><th>Revision</th><td>${esc(CFG.REVISION)}</td></tr></table>
     </header>
-    <div class="rtitle"><div><h2>${tape ? 'Tape Setting Test Report' : 'Laboratory Test Report'}</h2><p>${esc(s.tests.formatLabel || '')}${s.buyer_name ? ' · ' + esc(s.buyer_name) : ''}</p></div>
+    <div class="rtitle"><div><h2>${tape ? 'Tape Setting Test Report' : 'Laboratory Test Report'}${s.retest_of ? ' – Retest' : ''}</h2><p>${esc(s.tests.formatLabel || '')}${s.buyer_name ? ' · ' + esc(s.buyer_name) : ''}</p></div>
       <div class="stamp s-${ov || 'none'}"><small>Overall result</small><b>${ov || 'PENDING'}</b></div></div>
     <div class="rinfo">
-      ${[['Report number', s.report_no], ['Date checked', fmtDate(s.tested_at || s.received_at)], ['Stage', STAGES[s.stage].label], ['Sample / Production', s.sample_type],
+      ${[['Report number', s.report_no], ...(s.retest_of ? [['Retest of report no.', s.retest_of]] : []), ['Date checked', fmtDate(s.tested_at || s.received_at)], ['Stage', STAGES[s.stage].label], ['Sample / Production', s.sample_type],
          ...(job ? [['Job / PO number', s.job_po]] : []), ['Reference / Format no.', s.reference_no], ['Buyer', s.buyer_name], ...(STAGES[s.stage].extra ? [] : [['Customer', s.customer_name]]), ...(STAGES[s.stage].machine || s.machine_no ? [['Machine number', s.machine_no]] : []), ...(STAGES[s.stage].sreq || s.sample_req_no ? [['Sample request no.', s.sample_req_no]] : []),
          ['Item description', s.item_description + (s.color ? ' – ' + s.color : '')], ['Received', fmtDate(s.received_at)]]
         .map(([k, v]) => `<div><span>${esc(k)}</span><b>${esc(v || '—')}</b></div>`).join('')}
@@ -2048,8 +2128,8 @@ async function downloadXlsx(file, sheets) {
 }
 const xlDate = d => (d ? new Date(d).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
 function sampleXlRows(list) {
-  return [['Report no.', 'Sample request no.', 'Stage', 'Sample / Production', 'Buyer', 'Customer', 'Job / PO', 'Reference', 'Machine no.', 'Item', 'Color', 'Priority', 'Due date', 'Status', 'Overall result', 'Tests', 'Pass', 'Fail', 'Data', 'Failed tests', 'Received', 'Received by', 'Submitted', 'Tested by', 'Approved', 'Approved by'],
-    ...list.map(s => [s.report_no, s.sample_req_no || '', STAGES[s.stage]?.label, s.sample_type, s.buyer_name, s.customer_name, s.job_po, s.reference_no, s.machine_no, s.item_description, s.color, s.priority, s.due_date || '',
+  return [['Report no.', 'Retest of', 'Sample request no.', 'Stage', 'Sample / Production', 'Buyer', 'Customer', 'Job / PO', 'Reference', 'Machine no.', 'Item', 'Color', 'Priority', 'Due date', 'Status', 'Overall result', 'Tests', 'Pass', 'Fail', 'Data', 'Failed tests', 'Received', 'Received by', 'Submitted', 'Tested by', 'Approved', 'Approved by'],
+    ...list.map(s => [s.report_no, s.retest_of || '', s.sample_req_no || '', STAGES[s.stage]?.label, s.sample_type, s.buyer_name, s.customer_name, s.job_po, s.reference_no, s.machine_no, s.item_description, s.color, s.priority, s.due_date || '',
       STATUS[s.status]?.label, s.overall || '', s.summary?.total ?? '', s.summary?.pass ?? '', s.summary?.fail ?? '', s.summary?.data ?? '', (s.summary?.fails || []).join('; '),
       xlDate(s.received_at), who(s.received_by), xlDate(s.tested_at), who(s.tested_by), xlDate(s.approved_at), who(s.approved_by)])];
 }

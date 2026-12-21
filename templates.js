@@ -117,17 +117,20 @@
   const iso = (persp = { acc: { min: '4' }, ast: { min: '3-4' }, kcc: { min: '4' }, kst: { min: '3-4' } }) =>
     [use('WASH_ISOC06'), use('RUB_ISOX12'), use('WATER_ISOE01'), use('PERSP_ISOE04', { req: persp })];
   const perspBlank = { acc: blank, ast: blank, kcc: blank, kst: blank };
+  const persp4 = { acc: { min: '4' }, ast: { min: '4' }, kcc: { min: '4' }, kst: { min: '4' } };
 
+  /* USA buyer (AATCC) defaults: shrinkage -5.0 % to +5.0 %; colour fastness colour change & staining 4; crocking dry 4, wet 3.
+     PVH keeps its own report requirements. */
   const AATCC_BASE = (label, buyer, pvh) => ({
     label, buyer, testedBy: 'Laboratory Supervisor', gradeDecimal: true,
     sections: [
       ...physical({ picks: { set: { picks: { unit: 'count per inch' } } } }),
       use('STRETCH_ASTM'),
-      use('LAUNDER_AATCC135', { req: { shrink: { min: -5, max: 3 } } }),   // USA buyer requirement
-      use('CROCK_AATCC8', { req: { dry: { min: '3-4' }, wet: { min: '2-3' } }, add: pvh ? [L('app', 'Appearance', '', 'eval', {}, { note: 'Symbols and writing must be legible' })] : [] }),
-      use('WASH_AATCC61', { method: 'AATCC 61-2A Mod.', req: { st: { min: '4' } }, add: [L('app', 'Appearance', '', 'eval', {}, { note: 'No puckering/hardening of edges; no fraying; writing legible' })] }),
-      use('WATER_AATCC107'),
-      use('PERSP_ISOE04', { req: perspBlank }),
+      use('LAUNDER_AATCC135', { req: { shrink: pvh ? { min: -5, max: 3 } : { min: -5, max: 5 } } }),
+      use('CROCK_AATCC8', { req: pvh ? { dry: { min: '3-4' }, wet: { min: '2-3' } } : { dry: { min: '4' }, wet: { min: '3' } }, add: pvh ? [L('app', 'Appearance', '', 'eval', {}, { note: 'Symbols and writing must be legible' })] : [] }),
+      use('WASH_AATCC61', { method: 'AATCC 61-2A Mod.', req: { cc: { min: '4' }, st: { min: '4' } }, add: [L('app', 'Appearance', '', 'eval', {}, { note: 'No puckering/hardening of edges; no fraying; writing legible' })] }),
+      use('WATER_AATCC107', { req: { cc: { min: '4' }, st: { min: '4' } } }),
+      use('PERSP_ISOE04', { req: pvh ? perspBlank : persp4 }),
     ],
   });
 
@@ -172,7 +175,8 @@
     ISO: {
       label: 'ISO (General)', buyer: 'ISO', testedBy: 'Laboratory Assistant',
       sections: [...physical({ weight: { set: { weight: { kind: 'data', req: {} } } } }), use('STRETCH_ISO', { params: [LOAD('kgf'), { key: 'at_ext', label: '@ % Extension', def: '40' }] }),
-        use('LAUNDER_ISO6330', { drop: ['gen', 'cc', 'pill'], set: { shrink: { kind: 'data', req: {} } } }), ...iso()],
+        // ISO defaults: shrinkage -5.0 % to +5.0 %; colour change & staining 4; rubbing dry 4, wet 3
+        use('LAUNDER_ISO6330', { drop: ['gen', 'cc', 'pill'], req: { shrink: { min: -5, max: 5 } } }), ...iso(persp4)],
     },
     POLO: {
       label: 'Polo', buyer: 'Polo', testedBy: 'Laboratory Assistant',
