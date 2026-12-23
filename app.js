@@ -760,10 +760,17 @@ async function groupStats(list, groups) {
     const R = {}; res.forEach(r => ((R[r.sample_id] = R[r.sample_id] || {})[r.test_id] = r));
     tests.forEach(t => (per[t.id] = methodVerdicts(t.tests?.sections || [], R[t.id] || {})));
   }
-  return groups.map(g => {
-    const st = { name: g.name, codes: g.codes, tests: 0, pass: 0, fail: 0, data: 0, reports: 0, methods: {} };
+  // methods that are in no group are reported one by one (merged by test method, whatever name a buyer format gives them)
+  const inGroup = new Set(groups.flatMap(g => g.codes));
+  const loose = {};
+  Object.values(per).forEach(ms => ms.forEach(m => { const k = m.code || 'title:' + m.title; if (m.code && inGroup.has(m.code)) return;
+    if (!loose[k]) { const cm = S.methods[m.code]; loose[k] = { name: cm ? `${cm.title} [${cm.method}]` : m.title + (m.method ? ` [${m.method}]` : ''), codes: m.code ? [m.code] : [], key: k, loose: true }; } }));
+  const all = [...groups.map(g => ({ ...g, key: 'g:' + g.name })), ...Object.values(loose).sort((x, y) => x.name.localeCompare(y.name))];
+  return all.map(g => {
+    const st = { name: g.name, codes: g.codes, loose: !!g.loose, tests: 0, pass: 0, fail: 0, data: 0, reports: 0, methods: {} };
+    const match = m => (g.loose ? (m.code ? g.codes.includes(m.code) : g.key === 'title:' + m.title) : g.codes.includes(m.code));
     done.forEach(s => { let hit = false;
-      (per[s.id] || []).forEach(m => { if (!g.codes.includes(m.code) || !m.v) return; hit = true; st.tests++; st[m.v.toLowerCase()]++;
+      (per[s.id] || []).forEach(m => { if (!match(m) || !m.v) return; hit = true; st.tests++; st[m.v.toLowerCase()]++;
         const k = m.title + (m.method ? ' [' + m.method + ']' : ''), x = st.methods[k] = st.methods[k] || { tests: 0, pass: 0, fail: 0, data: 0 }; x.tests++; x[m.v.toLowerCase()]++; });
       if (hit) st.reports++; });
     return st;
@@ -801,6 +808,7 @@ const routes = [
   [/^#\/formats$/, viewFormats],
   [/^#\/format\/([\w-]+)$/, viewFormatEdit],
   [/^#\/methods$/, viewMethods],
+  [/^#\/groups$/, viewGroups],
   [/^#\/method\/([\w-]+)$/, viewMethodEdit],
   [/^#\/users$/, viewUsers],
   [/^#\/account$/, viewAccount],
@@ -830,6 +838,7 @@ const ICON = {
   edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
   list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  layers: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
   chart: '<path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/>',
   doc: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>',
   users: '<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M17 11a3 3 0 1 0 0-6M22 21a6 6 0 0 0-5-6"/>',
@@ -848,6 +857,7 @@ function shell() {
     ['#/specs', 'ruler', 'Specifications', true, 'wide-only'],
     ['#/formats', 'doc', 'Buyers', can('formats'), 'wide-only'],
     ['#/methods', 'flask', 'Test methods', can('formats'), 'wide-only'],
+    ['#/groups', 'layers', 'Test groups', can('reports'), 'wide-only'],
     ['#/users', 'users', 'Users & rights', can('users'), 'wide-only'],
     ['#/help', 'help', 'Help', true, ''],
   ].filter(x => x[3]);
@@ -1854,11 +1864,13 @@ async function viewReports() {
       if (s.overall && ['submitted', 'approved'].includes(s.status)) g[s.overall.toLowerCase()]++; });
     return Object.entries(m).sort((a, b) => b[1].rec - a[1].rec);
   };
-  const fails = {}; done.forEach(s => (s.summary?.fails || []).forEach(n => (fails[n] = (fails[n] || 0) + 1)));
-  const topFails = Object.entries(fails).sort((a, b) => b[1] - a[1]).slice(0, 10);
+  // most failed – counted by test group (and by test method for methods in no group)
+  const topFailsOf = arr => arr.filter(g => g.fail).sort((x, y) => y.fail - x.fail).slice(0, 10).map(g => [g.name, g.fail, g.tests]);
   const people = {}; list.forEach(s => { if (s.tested_by) { const p = people[s.tested_by] = people[s.tested_by] || { sub: 0, appr: 0 }; p.sub++; } if (s.approved_by) { const p = people[s.approved_by] = people[s.approved_by] || { sub: 0, appr: 0 }; p.appr++; } });
   const pk = Object.entries(periods), maxRec = Math.max(1, ...pk.map(([, p]) => p.rec));
-  const TG = await loadTestGroups(), GS = await groupStats(list, TG);
+  const TG = await loadTestGroups(), GSall = await groupStats(list, TG);
+  const GS = GSall.filter(g => !g.loose), GL = GSall.filter(g => g.loose && g.tests);
+  const topFails = topFailsOf(GSall);
   const fmtTat = h => (h === null ? '—' : h < 48 ? h.toFixed(1) + ' h' : (h / 24).toFixed(1) + ' days');
   const pr = (p, f) => (p + f ? Math.round(100 * p / (p + f)) + '%' : '—');
   const tbl = (title, rows, name) => `<section class="card"><h2>${title}</h2><div class="scroll"><table class="dtable"><thead><tr><th>${name}</th><th>Received</th><th>Approved</th><th>Pass</th><th>Fail</th><th>Data</th><th>Pass rate</th><th>Avg turnaround</th></tr></thead>
@@ -1891,20 +1903,21 @@ async function viewReports() {
       <div class="tres" style="height:${100 * (p.pass + p.fail + p.data) / maxRec}%"><i class="p" style="flex:${p.pass}"></i><i class="f" style="flex:${p.fail}"></i><i class="d" style="flex:${p.data}"></i></div></div>
       <small>${esc(labelOf(k))}</small></div>`).join('')}</div>
   </section>
-  <section class="card" id="tgcard"><div class="row-between"><h2>Test groups – pass / fail</h2><button class="btn noprint" id="tgedit">${ic('edit')} Edit test groups</button></div>
-    <p class="muted small">Submitted and approved reports in the period. Each test method on a report counts once: FAIL if any of its results failed.</p>
+  <section class="card" id="tgcard"><div class="row-between"><h2>Tests by test group – pass / fail</h2><a class="btn noprint" href="#/groups">${ic('edit')} Arrange test groups</a></div>
+    <p class="muted small">Submitted and approved reports in the period. Each test method on a report counts once: FAIL if any of its results failed. Methods that are in no group are listed after the groups.</p>
     <div class="scroll"><table class="dtable tgtable"><thead><tr><th>Test group</th><th>Reports</th><th>Tests</th><th>Pass</th><th>Fail</th><th>Data</th><th>Pass rate</th></tr></thead>
     <tbody>${GS.map(g => `<tr class="tgrow"><td><b>${esc(g.name)}</b><br><small class="muted">${g.codes.length} test method${g.codes.length === 1 ? '' : 's'}</small></td><td>${g.reports}</td><td>${g.tests}</td><td class="g">${g.pass}</td><td class="r">${g.fail}</td><td>${g.data}</td><td><div class="minibar"><i style="width:${g.pass + g.fail ? 100 * g.pass / (g.pass + g.fail) : 0}%"></i></div>${pr(g.pass, g.fail)}</td></tr>
-      ${Object.entries(g.methods).map(([k, x]) => `<tr class="tgsub"><td>${esc(k)}</td><td></td><td>${x.tests}</td><td class="g">${x.pass}</td><td class="r">${x.fail}</td><td>${x.data}</td><td>${pr(x.pass, x.fail)}</td></tr>`).join('')}`).join('') || '<tr><td colspan="7" class="muted">No test groups yet – press Edit test groups.</td></tr>'}</tbody></table></div>
+      ${Object.entries(g.methods).map(([k, x]) => `<tr class="tgsub"><td>${esc(k)}</td><td></td><td>${x.tests}</td><td class="g">${x.pass}</td><td class="r">${x.fail}</td><td>${x.data}</td><td>${pr(x.pass, x.fail)}</td></tr>`).join('')}`).join('') || '<tr><td colspan="7" class="muted">No test groups yet – press Arrange test groups.</td></tr>'}
+    ${GL.length ? `<tr class="tghead"><td colspan="7">Not in a group</td></tr>${GL.map(g => `<tr class="tgloose"><td>${esc(g.name)}</td><td>${g.reports}</td><td>${g.tests}</td><td class="g">${g.pass}</td><td class="r">${g.fail}</td><td>${g.data}</td><td>${pr(g.pass, g.fail)}</td></tr>`).join('')}` : ''}</tbody></table></div>
   </section>
   ${tbl('By stage', group(s => STAGES[s.stage]?.label), 'Stage')}
   ${tbl('By buyer', group(s => s.buyer_name), 'Buyer')}
   <div class="two">
-    <section class="card"><h2>Most failed tests</h2>${topFails.length ? `<div class="hbars">${topFails.map(([n, c]) => `<div><span>${esc(n)}</span><div><i style="width:${100 * c / topFails[0][1]}%"></i><b>${c}</b></div></div>`).join('')}</div>` : '<p class="muted">No failed tests in this period.</p>'}</section>
+    <section class="card"><h2>Most failed tests <small class="muted">(by test group)</small></h2>${topFails.length ? `<div class="hbars">${topFails.map(([n, c, t]) => `<div title="${c} of ${t} tests failed"><span>${esc(n)}</span><div><i style="width:${100 * c / topFails[0][1]}%"></i><b>${c}</b></div></div>`).join('')}</div>` : '<p class="muted">No failed tests in this period.</p>'}</section>
     <section class="card"><h2>Work by person</h2><table class="dtable"><thead><tr><th>Name</th><th>Submitted</th><th>Approved</th></tr></thead><tbody>${Object.entries(people).map(([id, p]) => `<tr><td>${esc(who(id) || id)}</td><td>${p.sub}</td><td>${p.appr}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No data</td></tr>'}</tbody></table></section>
   </div>`);
   const re = () => viewReports();
-  $('#tgedit').onclick = async () => { if (await editTestGroups(TG)) re(); };
+
   $$('[data-g]').forEach(b => b.onclick = () => { RP.group = b.dataset.g; re(); });
   $('#rr').onchange = e => { RP.range = e.target.value; if (RP.range === 'year' && RP.group === 'day') RP.group = 'month'; re(); };
   $('#rst').onchange = e => { RP.stage = e.target.value; re(); };
@@ -1919,11 +1932,11 @@ async function viewReports() {
         ['Samples received', list.length], ['Reports approved', appr.length], ['Still in progress', pending], ['Pass rate', rate === null ? '' : rate / 100], ['Failed reports', fail], ['Avg turnaround (h)', tat === null ? '' : Math.round(tat * 10) / 10]] },
       { name: { day: 'Daily', week: 'Weekly', month: 'Monthly' }[RP.group], rows: [['Period', 'Received', 'Approved', 'Pass', 'Fail', 'Data'], ...pk.map(([k, p]) => [labelOf(k), p.rec, p.appr, p.pass, p.fail, p.data])] },
       { name: 'Test groups', rows: [['Test group / test method', 'Reports', 'Tests', 'Pass', 'Fail', 'Data', 'Pass rate'],
-        ...GS.flatMap(x => [[x.name, x.reports, x.tests, x.pass, x.fail, x.data, x.pass + x.fail ? Math.round(100 * x.pass / (x.pass + x.fail)) / 100 : ''],
+        ...[...GS, ...GL.map(x => ({ ...x, name: x.name + ' (not in a group)', methods: {} }))].flatMap(x => [[x.name, x.reports, x.tests, x.pass, x.fail, x.data, x.pass + x.fail ? Math.round(100 * x.pass / (x.pass + x.fail)) / 100 : ''],
           ...Object.entries(x.methods).map(([k, m]) => ['   ' + k, '', m.tests, m.pass, m.fail, m.data, m.pass + m.fail ? Math.round(100 * m.pass / (m.pass + m.fail)) / 100 : ''])])] },
       { name: 'By stage', rows: [gh('Stage'), ...g(group(s => STAGES[s.stage]?.label))] },
       { name: 'By buyer', rows: [gh('Buyer'), ...g(group(s => s.buyer_name))] },
-      { name: 'Failed tests', rows: [['Test', 'Times failed'], ...topFails] },
+      { name: 'Failed tests', rows: [['Test group / test method', 'Times failed', 'Tests'], ...topFails] },
       { name: 'By person', rows: [['Name', 'Submitted', 'Approved'], ...Object.entries(people).map(([id, p]) => [who(id) || id, p.sub, p.appr])] },
       { name: 'Samples', rows: sampleXlRows(list) },
     ]);
@@ -2121,12 +2134,31 @@ function registerBuyer() {
 }
 
 /* ---------------------------- test methods --------------------------- */
+/* ---- Test groups: how test methods are combined in charts and summary reports ---- */
+async function viewGroups() {
+  if (!(can('reports') || can('formats'))) { location.hash = '#/'; return; }
+  await loadFormats();
+  const G = await loadTestGroups();
+  const used = new Set(G.flatMap(g => g.codes));
+  const name = c => S.methods[c] ? `${S.methods[c].title} [${S.methods[c].method}]` : c;
+  const free = Object.values(S.methods).filter(m => m.active !== false && !used.has(m.code));
+  const twice = [...new Set(G.flatMap(g => g.codes).filter((c, i, arr) => arr.indexOf(c) !== i))];
+  page(`<div class="row-between"><h1>Test groups</h1><div class="fbtns"><a class="btn" href="#/reports">${ic('chart')} Summary reports</a>${can('reports') ? `<button class="btn primary" id="tgedit">${ic('edit')} Arrange test groups</button>` : ''}</div></div>
+  <p class="muted">Test groups decide how tests are combined in the charts and summary reports (“Most failed tests”, “Tests by test group”). Put similar test methods in one group – e.g. every Stretch &amp; Recovery method – and they are counted together, whatever name a buyer format gives them.</p>
+  ${twice.length ? `<div class="alert warn">These test methods are in more than one group and are counted in each: ${twice.map(c => esc(name(c))).join(', ')}</div>` : ''}
+  <div class="tggrid">${G.map(g => `<section class="card"><h2>${esc(g.name)} <small class="muted">· ${g.codes.length} method${g.codes.length === 1 ? '' : 's'}</small></h2>
+    <div class="chips">${g.codes.map(c => `<span class="chip">${esc(name(c))}</span>`).join('') || '<span class="muted">No test methods yet</span>'}</div></section>`).join('') || '<section class="card muted">No test groups yet.</section>'}</div>
+  <section class="card"><h2>Not in a group <small class="muted">· shown one by one in reports</small></h2>
+    <div class="chips">${free.map(m => `<span class="chip ghost">${esc(m.title)} [${esc(m.method)}]</span>`).join('') || '<span class="muted">Every test method is in a group.</span>'}</div></section>`);
+  $('#tgedit') && ($('#tgedit').onclick = async () => { if (await editTestGroups(G)) viewGroups(); });
+}
+
 async function viewMethods() {
   if (!can('formats')) { location.hash = '#/'; return; }
   await loadFormats();
   const ms = Object.values(S.methods);
   const cats = [...new Set([...window.LAB.CATS, ...ms.map(m => m.cat || 'OTHER')])];
-  page(`<div class="row-between"><h1>Test methods</h1><div class="fbtns"><a class="btn" href="#/formats">${ic('doc')} Buyers</a><button class="btn primary" id="newm">+ New test method</button></div></div>
+  page(`<div class="row-between"><h1>Test methods</h1><div class="fbtns"><a class="btn" href="#/formats">${ic('doc')} Buyers</a><a class="btn" href="#/groups">${ic('layers')} Test groups</a><button class="btn primary" id="newm">+ New test method</button></div></div>
   <p class="muted">These are the methods you choose from when registering a buyer or receiving a sample. To make a new one, copy the closest method and adjust it.</p>
   ${cats.map(c => { const g = ms.filter(m => (m.cat || 'OTHER') === c); return g.length ? `<h2 class="cathead">${esc(c)}</h2><div class="flist">${g.map(m => `<div class="card fcard ${m.active === false ? 'off' : ''}">
     <div class="row-between"><div><b>${esc(m.title)}</b> <span class="muted">[${esc(m.method)}]</span><div class="muted small">${m.tests.length} result line${m.tests.length > 1 ? 's' : ''} · ${m.custom ? (m.builtin ? 'customised' : 'made in app') : 'built-in'}${m.stage ? ' · tape setting only' : ''}${m.active === false ? ' · hidden' : ''}</div></div>
@@ -2918,7 +2950,7 @@ const HELP = [
     ['How report numbers are made', 'NAE + year (26) + SR / PR / ES / EP / TS (request type) + day of the year (001–366) + number that day (001…), e.g. NAE26PR353001', '#/', ''],
     ['Delete a test request', 'Test sheet → Delete request (bottom bar) → reason. Only before it is submitted for approval. The log is under Users & rights → Deleted test requests', '#/', 'delete_req'],
     ['E-signatures', 'Administrator: Users & rights → each person → Upload signature (a photo or scan of the signature, ideally on white or transparent). It prints on the test report: Tested by (Laboratory Technician) and Approved by (Head of the Laboratory)', '#/users', 'users'],
-    ['Test groups pass / fail report', 'Summary reports → Test groups → Edit test groups: name a group and tick its test methods (e.g. all Stretch & Recovery). The table and Excel show tests, pass, fail and pass rate for each group and method', '#/reports', 'reports'],
+    ['Test groups (combine similar tests in reports)', 'Test groups → Arrange test groups: name a group and tick its test methods (e.g. all Stretch & Recovery). “Most failed tests” and “Tests by test group” in Summary reports count each group together', '#/groups', 'reports'],
     ['Register a request for an earlier date', 'Receive sample → Received date & time: pick the earlier date and time. The report number and due date follow that date', '#/new', 'receive'],
     ['Due date (TAT)', 'Set automatically from the test methods (Test methods → TAT hours / Overnight). Head of Laboratory / Administrator: change it on Receive sample or Edit registration with a TAT extension reason', '#/new', 'receive'],
     ['Edit registration (go back to receiving)', 'Open the sample → Edit registration: change stage, buyer, numbers, item details and tick / untick test methods', '#/', 'edit_req'],
