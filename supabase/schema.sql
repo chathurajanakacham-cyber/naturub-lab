@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 15
+--  Supabase database schema  –  version 16
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -574,3 +574,21 @@ grant execute on function public.delete_request(uuid, text) to authenticated;
 --  update public.profiles set role = 'admin'
 --  where id = (select id from auth.users where email = 'you@naturubeg.com');
 -- =====================================================================
+
+-- =====================================================================
+-- Lab settings shared by all users (version 16): e.g. test groups for the summary report
+-- =====================================================================
+create table if not exists public.lab_settings (
+  key        text primary key,
+  value      jsonb,
+  updated_at timestamptz default now(),
+  updated_by uuid default auth.uid()
+);
+alter table public.lab_settings enable row level security;
+drop policy if exists "settings read" on public.lab_settings;
+create policy "settings read" on public.lab_settings for select to authenticated using (public.is_staff());
+drop policy if exists "settings write" on public.lab_settings;
+create policy "settings write" on public.lab_settings for all to authenticated
+  using (public.has_right('reports')) with check (public.has_right('reports'));
+grant select, insert, update, delete on public.lab_settings to authenticated;
+

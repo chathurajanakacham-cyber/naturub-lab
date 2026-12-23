@@ -467,3 +467,11 @@ section.dim #tpick, section.dim #xwrap { opacity: .4; pointer-events: none; }
 .duebox { display: flex; flex-direction: column; gap: .15rem; }
 .duebox b { font-size: 1.25rem; color: var(--navy, #0b1f5c); }
 #duenotes { margin: .4rem 0 0 1rem; }
+.tgtable tr.tgrow td { border-top: 2px solid #dfe5f3; }
+.tgtable tr.tgsub td { color: #555; font-size: .88em; }
+.tgtable tr.tgsub td:first-child { padding-left: 1.6rem; }
+.tgmodal { max-height: 70vh; overflow: auto; }
+.mbox:has(.tgmodal) { max-width: 980px; }
+.tgmodal .tg { padding: .8rem; margin-bottom: .8rem; }
+.grow { flex: 1; margin-right: 1rem; }
+.tgmodal .mlist { max-height: none; overflow: visible; }

@@ -284,7 +284,8 @@
     FIBER_AATCC20A: { h: 2 },                                                                  // * fiber analysis
   };
   // Laboratory hours: 07:00 – 19:00, closed on Friday; 1 hour for administration; long tests start next day after 16:00
-  const LAB_TIME = { open: 7, close: 19, closedDays: [5], buffer: 1, lateAfter: 16 };
+  // minDays: Sample Room and Production requests are never due earlier than 1.5 working days (36 h, Friday not counted) after receiving
+  const LAB_TIME = { open: 7, close: 19, closedDays: [5], buffer: 1, lateAfter: 16, minDays: 1.5, minStages: ['sample_room', 'production'] };
   METHODS.forEach(m => { const t = TAT[m.code]; if (t) { m.tat = t.h; m.overnight = !!t.overnight; } });
 
   window.LAB = { TAT, LAB_TIME, PACKINGS, JOINTS, YARN_SEED, FIBERS, METHODS, TEMPLATES, LIBRARY, PRESETS, STAGES, CATS, EXTRA, GRADES, STAIN };

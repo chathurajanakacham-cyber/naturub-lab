@@ -126,6 +126,18 @@ function addWorkHours(d, h) {
   }
   return x;
 }
+// add calendar time, skipping closed days (Friday) completely
+function addOpenDays(d, days) {
+  let x = new Date(d), left = days * 864e5;
+  if (!isWorkDay(x)) { x.setHours(0, 0, 0, 0); while (!isWorkDay(x)) x.setDate(x.getDate() + 1); }
+  for (let i = 0; i < 60 && left > 0; i++) {
+    const mid = new Date(x); mid.setHours(24, 0, 0, 0);
+    const room = mid - x;
+    if (left <= room) return new Date(+x + left);
+    left -= room; x = mid; while (!isWorkDay(x)) x.setDate(x.getDate() + 1);
+  }
+  return x;
+}
 const tatOf = sec => { const m = S.methods?.[sec.code], d = window.LAB.TAT[sec.code];
   return { h: num(m?.tat) ?? d?.h ?? num(sec.tat) ?? 1, overnight: m && m.overnight !== undefined ? !!m.overnight : !!(d?.overnight || sec.overnight), known: !!(m?.tat != null || d) }; };
 const fmtDue = d => d ? new Date(d).toLocaleString('en-GB', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
@@ -157,8 +169,14 @@ function calcDue(received, stage, sections) {
       + (sameDay ? '' : r >= atHour(r, LT().lateAfter) && isWorkDay(r) ? ' – received after 16:00' : ' – waits for a working day before and after'));
     if (fin > end) end = fin;
   }
-  const due = addWorkHours(end, LT().buffer);
-  notes.push(`+ ${LT().buffer} h administration → due ${fmtDue(due)}`);
+  let due = addWorkHours(end, LT().buffer);
+  notes.push(`+ ${LT().buffer} h administration → ${fmtDue(due)}`);
+  if ((LT().minStages || []).includes(stage) && LT().minDays) {
+    const raw = addOpenDays(r, LT().minDays), min = workStart(raw);
+    notes.push(`Minimum ${LT().minDays} working days for ${STAGES[stage].label} (Friday not counted): ${fmtDue(raw)}${+min !== +raw ? ' → outside lab hours, next working day ' + fmtDue(min) : ''}`);
+    if (min > due) due = min;
+  }
+  notes.push(`Due ${fmtDue(due)}`);
   return { due, notes };
 }
 const dueOf = s => (s.due_at ? new Date(s.due_at) : s.due_date ? atHour(new Date(s.due_date), LT().close) : null);
@@ -452,6 +470,10 @@ function supaApi() {
       const { data, error } = await sb.rpc('delete_request', { p_id: id, p_reason: reason }); if (error) throw error;
       const paths = (data || []).filter(Boolean); if (paths.length) await sb.storage.from('specimens').remove(paths);
     },
+    async getSetting(k) { const { data } = await sb.from('lab_settings').select('value').eq('key', k).maybeSingle(); return data ? data.value : null; },
+    async setSetting(k, v) { return one(await sb.from('lab_settings').upsert({ key: k, value: v, updated_at: new Date().toISOString() }).select().single()); },
+    async resultsFor(ids) { const out = []; for (let i = 0; i < ids.length; i += 100) { const { data, error } = await sb.from('test_results').select('sample_id,test_id,verdict,override').in('sample_id', ids.slice(i, i + 100)); if (error) throw error; out.push(...(data || [])); } return out; },
+    async testsFor(ids) { const out = []; for (let i = 0; i < ids.length; i += 100) { const { data, error } = await sb.from('samples').select('id,tests').in('id', ids.slice(i, i + 100)); if (error) throw error; out.push(...(data || [])); } return out; },
     async deletedRequests() { const { data } = await sb.from('deleted_requests').select('*').order('deleted_at', { ascending: false }).limit(100); return data || []; },
     async uploadSignature(uid, blob) {
       const path = `signatures/${uid}-${Date.now()}.png`;
@@ -583,6 +605,10 @@ function demoApi() {
       d.samples = d.samples.filter(x => x.id !== id); delete d.results[id]; d.events = d.events.filter(e => e.sample_id !== id); save();
     },
     async deletedRequests() { return clone(load().deleted || []); },
+    async getSetting(k) { return clone((load().settings || {})[k] ?? null); },
+    async setSetting(k, v) { const d = load(); (d.settings = d.settings || {})[k] = clone(v); save(); return v; },
+    async resultsFor(ids) { const d = load(); return clone(ids.flatMap(id => Object.values(d.results[id] || {}).map(r => ({ ...r, sample_id: id })))); },
+    async testsFor(ids) { const d = load(); return clone(d.samples.filter(s => ids.includes(s.id)).map(s => ({ id: s.id, tests: s.tests }))); },
     async uploadSignature(uid, blob) { return await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(blob); }); },
     async adminClear(what) { const d = load(); let n;
       if (what === 'reports') { n = d.samples.length; d.samples = []; d.results = {}; d.events = []; d.counters = {}; d.cleared = true; }
@@ -691,11 +717,64 @@ function seedSpecs(d) {
         logo: [{ label: 'Logo Repeat Length', value: '115mm ± 10%' }, { label: 'Logo Length', value: '60mm ± 10%' }], date: '2026-12-06' } },
   ];
 }
+/* verdict of each test method on a report: FAIL if any line fails, PASS if lines pass, DATA if only data */
+function methodVerdicts(sections, R) {
+  return sections.map(sec => { const vs = sec.tests.map(t => finalVerdict(R[t.id])).filter(Boolean);
+    return { code: sec.code || '', title: sec.title, method: sec.method || '', v: vs.includes('FAIL') ? 'FAIL' : vs.includes('PASS') ? 'PASS' : vs.length ? 'DATA' : null }; });
+}
+/* test groups for the summary report (Summary reports → Test groups) */
+const DEFAULT_TEST_GROUPS = [
+  { name: 'Stretch & Recovery', codes: ['STRETCH_ASTM', 'STRETCH_ISO', 'STRETCH_LTD06', 'TAPE_ASTM', 'TAPE_ISO'] },
+  { name: 'Dimensional stability & Shrinkage', codes: ['LAUNDER_AATCC135', 'LAUNDER_ISO6330', 'APPEAR_AATCC143'] },
+];
+async function loadTestGroups() { try { const g = await API.getSetting('test_groups'); return Array.isArray(g) ? g : clone(DEFAULT_TEST_GROUPS); } catch (e) { return clone(DEFAULT_TEST_GROUPS); } }
+async function editTestGroups(groups) {
+  let G = clone(groups);
+  const all = m => m.active !== false;
+  const html = () => `<h3>Test groups for the summary report</h3>
+    <p class="muted small">Make a group, give it a name and tick the test methods that belong to it. The summary report counts how many of these tests passed or failed.</p>
+    <div id="tgl">${G.map((g, gi) => `<section class="card tg"><div class="row-between"><label class="grow">Group name<input data-gn="${gi}" value="${esc(g.name)}"></label><button type="button" class="link bad" data-gdel="${gi}">Delete group</button></div>
+      <div class="mlist">${methodChecklist('tg' + gi, all, m => g.codes.includes(m.code))}</div></section>`).join('')}</div>
+    <button type="button" class="btn" id="tgadd">+ Add group</button>`;
+  const res = await modal(`<div class="tgmodal">${html()}</div>`, d => {
+    const box = d.querySelector('.tgmodal');
+    return G.map((g, gi) => ({ name: (box.querySelector(`[data-gn="${gi}"]`)?.value || '').trim() || 'Group ' + (gi + 1), codes: [...box.querySelectorAll(`input[name=tg${gi}]:checked`)].map(x => x.value) }));
+  }, d => {
+    const box = d.querySelector('.tgmodal');
+    const read = () => { G = G.map((g, gi) => ({ name: box.querySelector(`[data-gn="${gi}"]`)?.value ?? g.name, codes: [...box.querySelectorAll(`input[name=tg${gi}]:checked`)].map(x => x.value) })); };
+    box.addEventListener('click', e => {
+      if (e.target.id === 'tgadd') { read(); G.push({ name: 'New group', codes: [] }); box.innerHTML = html(); }
+      const del = e.target.closest('[data-gdel]'); if (del) { read(); G.splice(+del.dataset.gdel, 1); box.innerHTML = html(); }
+    });
+  });
+  if (!res) return null;
+  await API.setSetting('test_groups', res); toast('Test groups saved'); return res;
+}
+async function groupStats(list, groups) {
+  const done = list.filter(s => ['submitted', 'approved'].includes(s.status));
+  const old = done.filter(s => !Array.isArray(s.summary?.methods)).map(s => s.id);   // reports submitted before version 20
+  const per = {};
+  done.forEach(s => { if (Array.isArray(s.summary?.methods)) per[s.id] = s.summary.methods; });
+  if (old.length) {
+    const [tests, res] = await Promise.all([API.testsFor(old), API.resultsFor(old)]);
+    const R = {}; res.forEach(r => ((R[r.sample_id] = R[r.sample_id] || {})[r.test_id] = r));
+    tests.forEach(t => (per[t.id] = methodVerdicts(t.tests?.sections || [], R[t.id] || {})));
+  }
+  return groups.map(g => {
+    const st = { name: g.name, codes: g.codes, tests: 0, pass: 0, fail: 0, data: 0, reports: 0, methods: {} };
+    done.forEach(s => { let hit = false;
+      (per[s.id] || []).forEach(m => { if (!g.codes.includes(m.code) || !m.v) return; hit = true; st.tests++; st[m.v.toLowerCase()]++;
+        const k = m.title + (m.method ? ' [' + m.method + ']' : ''), x = st.methods[k] = st.methods[k] || { tests: 0, pass: 0, fail: 0, data: 0 }; x.tests++; x[m.v.toLowerCase()]++; });
+      if (hit) st.reports++; });
+    return st;
+  });
+}
+
 function summaryOf(sections, R) {
   const rows = sections.flatMap(sec => sec.tests.map(t => ({ t, label: sec.title + (sec.tests.length > 1 || t.name !== sec.title ? ' – ' + t.name : '') })));
   const v = rows.map(x => finalVerdict(R[x.t.id]));
   return { total: rows.length, pass: v.filter(x => x === 'PASS').length, fail: v.filter(x => x === 'FAIL').length, data: v.filter(x => x === 'DATA').length,
-    fails: rows.filter(x => finalVerdict(R[x.t.id]) === 'FAIL').map(x => x.label) };
+    fails: rows.filter(x => finalVerdict(R[x.t.id]) === 'FAIL').map(x => x.label), methods: methodVerdicts(sections, R) };
 }
 
 /* --------------------------- buyer formats -------------------------- */
@@ -1779,6 +1858,7 @@ async function viewReports() {
   const topFails = Object.entries(fails).sort((a, b) => b[1] - a[1]).slice(0, 10);
   const people = {}; list.forEach(s => { if (s.tested_by) { const p = people[s.tested_by] = people[s.tested_by] || { sub: 0, appr: 0 }; p.sub++; } if (s.approved_by) { const p = people[s.approved_by] = people[s.approved_by] || { sub: 0, appr: 0 }; p.appr++; } });
   const pk = Object.entries(periods), maxRec = Math.max(1, ...pk.map(([, p]) => p.rec));
+  const TG = await loadTestGroups(), GS = await groupStats(list, TG);
   const fmtTat = h => (h === null ? '—' : h < 48 ? h.toFixed(1) + ' h' : (h / 24).toFixed(1) + ' days');
   const pr = (p, f) => (p + f ? Math.round(100 * p / (p + f)) + '%' : '—');
   const tbl = (title, rows, name) => `<section class="card"><h2>${title}</h2><div class="scroll"><table class="dtable"><thead><tr><th>${name}</th><th>Received</th><th>Approved</th><th>Pass</th><th>Fail</th><th>Data</th><th>Pass rate</th><th>Avg turnaround</th></tr></thead>
@@ -1811,6 +1891,12 @@ async function viewReports() {
       <div class="tres" style="height:${100 * (p.pass + p.fail + p.data) / maxRec}%"><i class="p" style="flex:${p.pass}"></i><i class="f" style="flex:${p.fail}"></i><i class="d" style="flex:${p.data}"></i></div></div>
       <small>${esc(labelOf(k))}</small></div>`).join('')}</div>
   </section>
+  <section class="card" id="tgcard"><div class="row-between"><h2>Test groups – pass / fail</h2><button class="btn noprint" id="tgedit">${ic('edit')} Edit test groups</button></div>
+    <p class="muted small">Submitted and approved reports in the period. Each test method on a report counts once: FAIL if any of its results failed.</p>
+    <div class="scroll"><table class="dtable tgtable"><thead><tr><th>Test group</th><th>Reports</th><th>Tests</th><th>Pass</th><th>Fail</th><th>Data</th><th>Pass rate</th></tr></thead>
+    <tbody>${GS.map(g => `<tr class="tgrow"><td><b>${esc(g.name)}</b><br><small class="muted">${g.codes.length} test method${g.codes.length === 1 ? '' : 's'}</small></td><td>${g.reports}</td><td>${g.tests}</td><td class="g">${g.pass}</td><td class="r">${g.fail}</td><td>${g.data}</td><td><div class="minibar"><i style="width:${g.pass + g.fail ? 100 * g.pass / (g.pass + g.fail) : 0}%"></i></div>${pr(g.pass, g.fail)}</td></tr>
+      ${Object.entries(g.methods).map(([k, x]) => `<tr class="tgsub"><td>${esc(k)}</td><td></td><td>${x.tests}</td><td class="g">${x.pass}</td><td class="r">${x.fail}</td><td>${x.data}</td><td>${pr(x.pass, x.fail)}</td></tr>`).join('')}`).join('') || '<tr><td colspan="7" class="muted">No test groups yet – press Edit test groups.</td></tr>'}</tbody></table></div>
+  </section>
   ${tbl('By stage', group(s => STAGES[s.stage]?.label), 'Stage')}
   ${tbl('By buyer', group(s => s.buyer_name), 'Buyer')}
   <div class="two">
@@ -1818,6 +1904,7 @@ async function viewReports() {
     <section class="card"><h2>Work by person</h2><table class="dtable"><thead><tr><th>Name</th><th>Submitted</th><th>Approved</th></tr></thead><tbody>${Object.entries(people).map(([id, p]) => `<tr><td>${esc(who(id) || id)}</td><td>${p.sub}</td><td>${p.appr}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No data</td></tr>'}</tbody></table></section>
   </div>`);
   const re = () => viewReports();
+  $('#tgedit').onclick = async () => { if (await editTestGroups(TG)) re(); };
   $$('[data-g]').forEach(b => b.onclick = () => { RP.group = b.dataset.g; re(); });
   $('#rr').onchange = e => { RP.range = e.target.value; if (RP.range === 'year' && RP.group === 'day') RP.group = 'month'; re(); };
   $('#rst').onchange = e => { RP.stage = e.target.value; re(); };
@@ -1831,6 +1918,9 @@ async function viewReports() {
       { name: 'Summary', rows: [['Naturub Lab – summary report'], ['Period', `${fmtDate(from)} – ${fmtDate(new Date(Math.min(to - 864e5, Date.now())))}`], ['Grouped', RP.group], ['Stage', RP.stage ? STAGES[RP.stage].label : 'All'], ['Buyer', RP.buyer || 'All'], [],
         ['Samples received', list.length], ['Reports approved', appr.length], ['Still in progress', pending], ['Pass rate', rate === null ? '' : rate / 100], ['Failed reports', fail], ['Avg turnaround (h)', tat === null ? '' : Math.round(tat * 10) / 10]] },
       { name: { day: 'Daily', week: 'Weekly', month: 'Monthly' }[RP.group], rows: [['Period', 'Received', 'Approved', 'Pass', 'Fail', 'Data'], ...pk.map(([k, p]) => [labelOf(k), p.rec, p.appr, p.pass, p.fail, p.data])] },
+      { name: 'Test groups', rows: [['Test group / test method', 'Reports', 'Tests', 'Pass', 'Fail', 'Data', 'Pass rate'],
+        ...GS.flatMap(x => [[x.name, x.reports, x.tests, x.pass, x.fail, x.data, x.pass + x.fail ? Math.round(100 * x.pass / (x.pass + x.fail)) / 100 : ''],
+          ...Object.entries(x.methods).map(([k, m]) => ['   ' + k, '', m.tests, m.pass, m.fail, m.data, m.pass + m.fail ? Math.round(100 * m.pass / (m.pass + m.fail)) / 100 : ''])])] },
       { name: 'By stage', rows: [gh('Stage'), ...g(group(s => STAGES[s.stage]?.label))] },
       { name: 'By buyer', rows: [gh('Buyer'), ...g(group(s => s.buyer_name))] },
       { name: 'Failed tests', rows: [['Test', 'Times failed'], ...topFails] },
@@ -2828,6 +2918,7 @@ const HELP = [
     ['How report numbers are made', 'NAE + year (26) + SR / PR / ES / EP / TS (request type) + day of the year (001–366) + number that day (001…), e.g. NAE26PR353001', '#/', ''],
     ['Delete a test request', 'Test sheet → Delete request (bottom bar) → reason. Only before it is submitted for approval. The log is under Users & rights → Deleted test requests', '#/', 'delete_req'],
     ['E-signatures', 'Administrator: Users & rights → each person → Upload signature (a photo or scan of the signature, ideally on white or transparent). It prints on the test report: Tested by (Laboratory Technician) and Approved by (Head of the Laboratory)', '#/users', 'users'],
+    ['Test groups pass / fail report', 'Summary reports → Test groups → Edit test groups: name a group and tick its test methods (e.g. all Stretch & Recovery). The table and Excel show tests, pass, fail and pass rate for each group and method', '#/reports', 'reports'],
     ['Register a request for an earlier date', 'Receive sample → Received date & time: pick the earlier date and time. The report number and due date follow that date', '#/new', 'receive'],
     ['Due date (TAT)', 'Set automatically from the test methods (Test methods → TAT hours / Overnight). Head of Laboratory / Administrator: change it on Receive sample or Edit registration with a TAT extension reason', '#/new', 'receive'],
     ['Edit registration (go back to receiving)', 'Open the sample → Edit registration: change stage, buyer, numbers, item details and tick / untick test methods', '#/', 'edit_req'],
