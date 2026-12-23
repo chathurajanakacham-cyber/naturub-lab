@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 14
+--  Supabase database schema  –  version 15
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -177,6 +177,8 @@ alter table public.samples add column if not exists summary jsonb;   -- counts +
 
 alter table public.samples add column if not exists machine_no text;           -- tape setting
 alter table public.samples add column if not exists sample_req_no text;        -- Sample Room request no.
+alter table public.samples add column if not exists due_at timestamptz;              -- due date & time from the testing TAT
+alter table public.samples add column if not exists due_reason text;             -- TAT extension reason (Head / Administrator)
 alter table public.samples add column if not exists retest_of text;            -- previous report no. (retest)
 alter table public.samples add column if not exists retest_of_id uuid references public.samples(id) on delete set null;
 -- Required numbers per stage (checked when a request is received, and when its stage or numbers are changed;
@@ -213,10 +215,12 @@ create table if not exists public.report_counters (
 );
 alter table public.report_counters enable row level security;   -- only the trigger below uses it
 
-create or replace function public.next_report_no(p_stage text)
+-- the report number follows the received date (a request can be registered later for an earlier date)
+drop function if exists public.next_report_no(text);
+create or replace function public.next_report_no(p_stage text, p_day date default null)
 returns text language plpgsql security definer set search_path = public as $$
 declare
-  d   date := (now() at time zone 'Africa/Cairo')::date;
+  d   date := coalesce(p_day, (now() at time zone 'Africa/Cairo')::date);
   n   integer;
   ltr text := case p_stage
     when 'sample_room' then 'SR' when 'production' then 'PR'
@@ -232,8 +236,12 @@ end $$;
 create or replace function public.samples_before_insert()
 returns trigger language plpgsql as $$
 begin
+  new.received_at := coalesce(new.received_at, now());
+  if new.received_at > now() + interval '5 minutes' then
+    raise exception 'The received date cannot be in the future';
+  end if;
   if new.report_no is null or new.report_no = '' then
-    new.report_no := public.next_report_no(new.stage);
+    new.report_no := public.next_report_no(new.stage, (new.received_at at time zone 'Africa/Cairo')::date);
   end if;
   new.received_by := coalesce(new.received_by, auth.uid());
   perform public.samples_check_numbers(new);
@@ -249,6 +257,18 @@ returns trigger language plpgsql security definer set search_path = public as $$
 begin
   new.updated_at := now();
   if auth.uid() is null then return new; end if;   -- SQL Editor
+  -- only the Head of Laboratory / Administrator change a due date by hand (with a TAT extension reason);
+  -- otherwise it may only be recalculated together with a change of the tests or stage
+  if new.due_at is distinct from old.due_at and not public.has_role(array['admin','head'])
+     and new.tests is not distinct from old.tests and new.stage is not distinct from old.stage then
+    raise exception 'Only the Head of Laboratory or the Administrator can change the due date';
+  end if;
+  if new.due_reason is distinct from old.due_reason and not public.has_role(array['admin','head']) then
+    raise exception 'Only the Head of Laboratory or the Administrator can give a TAT extension';
+  end if;
+  if new.due_reason is distinct from old.due_reason and coalesce(trim(new.due_reason),'') = '' and new.due_at is distinct from old.due_at then
+    raise exception 'Enter the TAT extension reason';
+  end if;
   if (new.stage, new.job_po, new.reference_no, new.machine_no, new.sample_req_no)
      is distinct from (old.stage, old.job_po, old.reference_no, old.machine_no, old.sample_req_no) then
     perform public.samples_check_numbers(new);    -- registration was edited

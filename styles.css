@@ -464,3 +464,6 @@ h3 .link { font-size: .85rem; margin-left: .5rem; }
 .chip.rtag { background: #fff1db; border-color: #f2cf96; }
 section.dim #tpick, section.dim #xwrap { opacity: .4; pointer-events: none; }
 #rtlist { max-height: 320px; overflow: auto; margin: .4rem 0; }
+.duebox { display: flex; flex-direction: column; gap: .15rem; }
+.duebox b { font-size: 1.25rem; color: var(--navy, #0b1f5c); }
+#duenotes { margin: .4rem 0 0 1rem; }

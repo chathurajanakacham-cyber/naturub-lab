@@ -102,6 +102,69 @@ function cairoDay(dt) {
 const makeReportNo = (stage, dt, n) => { const c = cairoDay(dt); return `NAE${c.yy}${STAGES[stage]?.code || 'XX'}${String(c.doy).padStart(3, '0')}${String(n).padStart(3, '0')}`; };
 const REPORT_NO_RE = /NAE\d{2}[A-Z]{2}\d{6}|NAE[^A-Za-z0-9]{0,3}LAB[^A-Za-z0-9]{0,3}\d{2}[^A-Za-z0-9]{0,3}\d{5}/;
 
+/* ---- due date from the turn-around time (TAT) of the requested tests ----
+   Lab hours 07:00–19:00, closed Friday (LAB_TIME). Tests run side by side: the longest normal test sets the time.
+   Overnight tests (AATCC water, phenolic yellowing) take one whole day: they start on the receiving day only when received
+   before 16:00, and only when the next day is a working day (Thursday → start Saturday, finish Sunday).
+   Then 1 hour for administration. Tape setting: same day. */
+const LT = () => window.LAB.LAB_TIME;
+const isWorkDay = d => !LT().closedDays.includes(d.getDay());
+const atHour = (d, h) => { const x = new Date(d); x.setHours(Math.floor(h), Math.round((h % 1) * 60), 0, 0); return x; };
+const nextWorkDay = d => { let x = atHour(d, LT().open); do { x.setDate(x.getDate() + 1); } while (!isWorkDay(x)); return x; };
+function workStart(d) {   // the first working moment at or after d
+  let x = new Date(d);
+  if (!isWorkDay(x) || x >= atHour(x, LT().close)) return nextWorkDay(x);
+  if (x < atHour(x, LT().open)) return atHour(x, LT().open);
+  return x;
+}
+function addWorkHours(d, h) {
+  let x = workStart(d), left = h * 36e5;
+  for (let i = 0; i < 400; i++) {
+    const room = atHour(x, LT().close) - x;
+    if (left <= room) return new Date(+x + left);
+    left -= room; x = nextWorkDay(x);
+  }
+  return x;
+}
+const tatOf = sec => { const m = S.methods?.[sec.code], d = window.LAB.TAT[sec.code];
+  return { h: num(m?.tat) ?? d?.h ?? num(sec.tat) ?? 1, overnight: m && m.overnight !== undefined ? !!m.overnight : !!(d?.overnight || sec.overnight), known: !!(m?.tat != null || d) }; };
+const fmtDue = d => d ? new Date(d).toLocaleString('en-GB', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
+function calcDue(received, stage, sections) {
+  const r = new Date(received), notes = [];
+  if (STAGES[stage]?.tape) {
+    const st = workStart(r), due = atHour(st, LT().close);
+    notes.push(`Tape setting – completed the same working day (by ${String(LT().close).padStart(2, '0')}:00).`);
+    return { due, notes };
+  }
+  const list = sections.map(sec => ({ sec, ...tatOf(sec) }));
+  const normal = list.filter(x => !x.overnight), night = list.filter(x => x.overnight);
+  let end = workStart(r);
+  if (normal.length) {
+    const big = normal.reduce((p, x) => (x.h > p.h ? x : p));
+    end = addWorkHours(r, big.h);
+    notes.push(`Tests run side by side – longest: ${big.sec.title} [${big.sec.method || ''}] ${big.h} h → ${fmtDue(end)}`);
+  }
+  if (night.length) {
+    let day = new Date(r);
+    if (!isWorkDay(day) || r >= atHour(r, LT().lateAfter)) day = nextWorkDay(day);
+    const nextIsWork = x => { const y = new Date(x); y.setDate(y.getDate() + 1); return isWorkDay(y); };
+    while (!nextIsWork(day)) day = nextWorkDay(day);
+    const sameDay = day.toDateString() === r.toDateString();
+    const start = sameDay ? workStart(r) : atHour(day, LT().open);
+    const h = Math.max(...night.map(x => x.h));
+    let fin = new Date(+start + h * 36e5); fin = workStart(fin);
+    notes.push(`Overnight test${night.length > 1 ? 's' : ''} (${night.map(x => x.sec.title + ' [' + (x.sec.method || '') + ']').join(', ')}): start ${fmtDue(start)}, ready ${fmtDue(fin)}`
+      + (sameDay ? '' : r >= atHour(r, LT().lateAfter) && isWorkDay(r) ? ' – received after 16:00' : ' – waits for a working day before and after'));
+    if (fin > end) end = fin;
+  }
+  const due = addWorkHours(end, LT().buffer);
+  notes.push(`+ ${LT().buffer} h administration → due ${fmtDue(due)}`);
+  return { due, notes };
+}
+const dueOf = s => (s.due_at ? new Date(s.due_at) : s.due_date ? atHour(new Date(s.due_date), LT().close) : null);
+const toLocalInput = d => { const x = new Date(d); x.setMinutes(x.getMinutes() - x.getTimezoneOffset()); return x.toISOString().slice(0, 16); };
+const canDue = () => FULL_ACCESS.includes(S.profile?.role);   // Head of Laboratory / Administrator change due dates
+
 /* ---- fiber composition (AATCC TM20A etc.) ---- */
 const FIBER_SYN = { nylon: 'polyamide', polyamide: 'polyamide', pa: 'polyamide', spandex: 'elastane', elastane: 'elastane', elasthane: 'elastane', lycra: 'elastane',
   polyester: 'polyester', pes: 'polyester', pet: 'polyester', rubber: 'elastodiene', elastodiene: 'elastodiene', 'natural rubber': 'elastodiene' };
@@ -355,7 +418,7 @@ async function pickTest(section) {
 /* ------------------------------ data ------------------------------- */
 let sb = null;
 const API = DEMO ? demoApi() : supaApi();
-const LIST_COLS = 'id,report_no,retest_of,retest_of_id,stage,sample_type,template_code,buyer_name,customer_name,job_po,reference_no,machine_no,sample_req_no,item_description,color,priority,due_date,status,overall,summary,received_at,received_by,tested_at,tested_by,approved_at,approved_by';
+const LIST_COLS = 'id,due_at,due_reason,report_no,retest_of,retest_of_id,stage,sample_type,template_code,buyer_name,customer_name,job_po,reference_no,machine_no,sample_req_no,item_description,color,priority,due_date,status,overall,summary,received_at,received_by,tested_at,tested_by,approved_at,approved_by';
 
 function supaApi() {
   const one = ({ data, error }) => { if (error) throw error; return data; };
@@ -483,10 +546,10 @@ function demoApi() {
     async listSamples(since) { return clone(load().samples).filter(s => !since || s.received_at >= since).sort((a, b) => b.received_at.localeCompare(a.received_at)); },
     async getSample(id) { const s = load().samples.find(x => x.id === id); if (!s) throw new Error('Not found'); return clone(s); },
     async createSample(o) {
-      const d = load(), now = new Date().toISOString(), day = cairoDay(now).key;
+      const d = load(), now = o.received_at || new Date().toISOString(), day = cairoDay(now).key;
       d.counters = d.counters || {}; d.counters[day] = (d.counters[day] || 0) + 1;
       const s = Object.assign({ id: uid(), report_no: makeReportNo(o.stage, now, d.counters[day]),
-        status: 'received', photos: [], params: {}, received_by: me?.id, received_at: new Date().toISOString() }, o);
+        status: 'received', photos: [], params: {}, received_by: me?.id, received_at: now }, o);
       d.samples.push(s); save(); return clone(s);
     },
     async updateSample(id, patch) {
@@ -855,7 +918,7 @@ async function viewDashboard() {
 
 function card(s) {
   const st = STATUS[s.status];
-  const late = s.due_date && OPEN.includes(s.status) && new Date(s.due_date) < new Date(new Date().toDateString());
+  const late = dueOf(s) && OPEN.includes(s.status) && dueOf(s) < new Date();
   return `<a class="scard sl-${s.stage}" href="#/s/${s.id}">
     <div class="row-between"><b class="rno">${esc(s.report_no)}</b><span class="badge ${st.cls}">${st.label}</span></div>
     <div class="sub">${esc(s.item_description || '')}</div>
@@ -864,7 +927,7 @@ function card(s) {
       ${s.priority === 'Urgent' ? '<span class="chip urgent">Urgent</span>' : ''}
       ${late ? '<span class="chip urgent">Overdue</span>' : ''}
       ${s.overall ? `<span class="v v-${s.overall}">${s.overall}</span>` : ''}</div>
-    <div class="muted small">${s.retest_of ? '<b class="rtag">Retest of ' + esc(s.retest_of) + '</b> · ' : ''}${s.job_po ? 'Job ' + esc(s.job_po) + ' · ' : ''}${s.reference_no ? 'Ref ' + esc(s.reference_no) + ' · ' : ''}${s.sample_req_no ? 'Request ' + esc(s.sample_req_no) + ' · ' : ''}${s.machine_no ? 'Machine ' + esc(s.machine_no) + ' · ' : ''}${fmtDT(s.received_at)}${s.due_date ? ' · Due ' + fmtDate(s.due_date) : ''}</div>
+    <div class="muted small">${s.retest_of ? '<b class="rtag">Retest of ' + esc(s.retest_of) + '</b> · ' : ''}${s.job_po ? 'Job ' + esc(s.job_po) + ' · ' : ''}${s.reference_no ? 'Ref ' + esc(s.reference_no) + ' · ' : ''}${s.sample_req_no ? 'Request ' + esc(s.sample_req_no) + ' · ' : ''}${s.machine_no ? 'Machine ' + esc(s.machine_no) + ' · ' : ''}${fmtDT(s.received_at)}${dueOf(s) ? ' · Due ' + fmtDue(dueOf(s)) : ''}</div>
   </a>`;
 }
 
@@ -915,9 +978,17 @@ function viewReceive(retestId) {
         <label class="span2">Item description<input name="item_description" required placeholder="e.g. 25 mm knitted elastic, black"></label>
         <label>Color<input name="color"></label>
         <label>Priority<select name="priority"><option>Normal</option><option>Urgent</option></select></label>
-        <label>Due date<input name="due_date" type="date"></label>
+        <label>Received date &amp; time<input name="received_at" type="datetime-local" required></label>
         <label class="span2">Notes<textarea name="notes" rows="2"></textarea></label>
       </div>
+      <p class="muted small">Received earlier? Pick the earlier date and time – the report number and due date follow that date.</p>
+    </section>
+    <section class="card" id="duecard">
+      <h2 class="step"><span>4</span>Due date (from the testing TAT)</h2>
+      <div class="duebox"><b id="duetxt">—</b><span class="muted small" id="duesub"></span></div>
+      <details class="extra"><summary>How it was calculated</summary><ul id="duenotes" class="small"></ul></details>
+      ${canDue() ? `<div class="grid2 mt"><label>Change due date (Head of Laboratory / Administrator)<input name="due_override" type="datetime-local"></label>
+        <label>TAT extension reason <em class="reqstar">*</em><input name="due_reason" placeholder="required when the due date is changed"></label></div>` : ''}
     </section>
     <section class="card">
       <div class="row-between"><h2 class="step"><span>3</span>Test methods requested</h2><span class="pill" id="tcount"></span></div>
@@ -928,6 +999,9 @@ function viewReceive(retestId) {
     <div class="actions"><a class="btn" href="#/">Cancel</a><button class="btn primary">Save & start testing</button></div>
   </form>`);
   const f = $('#rf');
+  $('#tpick').closest('section').after($('#duecard'));
+  const nowLocal = toLocalInput(new Date());
+  f.received_at.value = nowLocal; f.received_at.max = nowLocal;
   const curStage = () => f.querySelector('[name=stage]:checked').value;
   /* ---- retest: link to a previous report ---- */
   let prev = null, prevFails = null, allSamples = null;
@@ -1041,8 +1115,28 @@ function viewReceive(retestId) {
     const secs = clone(prev.tests?.sections || []);
     return m === 'all' ? secs : secs.map(sc => ({ ...sc, tests: sc.tests.filter(t => prevFails.has(t.id)) })).filter(sc => sc.tests.length);
   };
-  const upd = () => { const rs = rtSections(); const n = rs ? rs.length : $$('input[name=t]:checked, input[name=x]:checked, input[name=tp]:checked, input[name=td]:checked, input[name=sr]:checked:not([value=""]), .mchk.fixed input', f).length; $('#tcount').textContent = n + ' method' + (n === 1 ? '' : 's') + ' selected'; };
-  f.addEventListener('change', e => { if (['t', 'x', 'tp', 'td', 'sr'].includes(e.target.name)) upd(); });
+  let dueCalc = null;
+  const chosenSections = () => {
+    const rs = rtSections(); if (rs) return rs;
+    const st = STAGES[curStage()], fd = new FormData(f);
+    const t = st.tape ? null : S.formats[fd.get('template_code')];
+    const fb = c => (t && t.sections.find(x => x.code === c)) || S.methods[c];
+    return (st.tape ? [...fd.getAll('td'), ...(fd.get('sr') ? [fd.get('sr')] : []), ...fd.getAll('x')].map(c => S.methods[c])
+      : st.extra ? [...EXTRA.mandatory.map(fb), ...(fd.get('sr') ? [fb(fd.get('sr'))] : []), ...fd.getAll('x').map(c => S.methods[c])]
+      : [...fd.getAll('t').map(i => t.sections[+i]), ...fd.getAll('x').map(c => S.methods[c])]).filter(Boolean);
+  };
+  const drawDue = () => {
+    const rv = f.received_at.value ? new Date(f.received_at.value) : new Date();
+    const secs = chosenSections();
+    if (!secs.length && !STAGES[curStage()].tape) { dueCalc = null; $('#duetxt').textContent = '—'; $('#duesub').textContent = 'select the test methods'; $('#duenotes').innerHTML = ''; return; }
+    dueCalc = calcDue(rv, curStage(), secs);
+    const ov = f.due_override?.value;
+    $('#duetxt').textContent = fmtDue(ov ? new Date(ov) : dueCalc.due);
+    $('#duesub').textContent = ov ? `changed (calculated: ${fmtDue(dueCalc.due)})` : 'calculated automatically';
+    $('#duenotes').innerHTML = dueCalc.notes.map(n => `<li>${esc(n)}</li>`).join('');
+  };
+  const upd = () => { setTimeout(drawDue, 0); const rs = rtSections(); const n = rs ? rs.length : $$('input[name=t]:checked, input[name=x]:checked, input[name=tp]:checked, input[name=td]:checked, input[name=sr]:checked:not([value=""]), .mchk.fixed input', f).length; $('#tcount').textContent = n + ' method' + (n === 1 ? '' : 's') + ' selected'; };
+  f.addEventListener('change', e => { if (['t', 'x', 'tp', 'td', 'sr'].includes(e.target.name)) upd(); if (['received_at', 'due_override'].includes(e.target.name)) drawDue(); });
   f.template_code.onchange = drawTests;
   $$('[name=stage]', f).forEach(r => r.onchange = drawStage);
   drawStage();
@@ -1057,6 +1151,10 @@ function viewReceive(retestId) {
       : st.extra ? [...EXTRA.mandatory.map(fb), ...(fd.get('sr') ? [fb(fd.get('sr'))] : []), ...fd.getAll('x').map(c => S.methods[c])].filter(Boolean)
       : [...fd.getAll('t').map(i => t.sections[+i]), ...fd.getAll('x').map(c => S.methods[c])];
     if (isRetest() && !prev) return toast('Choose the previous report for this retest', true);
+    const recv = f.received_at.value ? new Date(f.received_at.value) : new Date();
+    if (recv > new Date(Date.now() + 5 * 60e3)) return toast('The received date cannot be in the future', true);
+    const over = f.due_override?.value ? new Date(f.due_override.value) : null, why = (f.due_reason?.value || '').trim();
+    if (over && !why) { f.due_reason.focus(); return toast('Enter the TAT extension reason for the changed due date', true); }
     const copied = rtSections();
     if (!copied && !chosen.length) return toast('Select at least one test method', true);
     const used = new Set(), sections = copied || chosen.map(m => snapMethod(m, used));
@@ -1074,13 +1172,16 @@ function viewReceive(retestId) {
         ...(st.machine ? { machine_no: fd.get('machine_no') } : {}),
         ...(st.sreq ? { sample_req_no: fd.get('sample_req_no') } : {}),
         reference_no: fd.get('reference_no'), item_description: fd.get('item_description'), color: fd.get('color'),
-        priority: fd.get('priority'), due_date: fd.get('due_date') || null, notes: fd.get('notes'),
+        priority: fd.get('priority'), notes: fd.get('notes'),
+        ...(() => { const d = over || calcDue(recv, stage, sections).due; return { due_at: d.toISOString(), due_date: toLocalInput(d).slice(0, 10), due_reason: over ? why : null }; })(),
+        ...(Math.abs(recv - Date.now()) > 10 * 60e3 ? { received_at: recv.toISOString() } : {}),
         ...(prev ? { retest_of: prev.report_no, retest_of_id: prev.id } : {}),
         tests: { sections, testedBy: t.testedBy, gradeDecimal: !!t.gradeDecimal, style: t.style || '', formatLabel: t.label, specApplied,
           ...(prev ? { retest: { of: prev.report_no, id: prev.id, mode: f.querySelector('[name=rtmode]:checked')?.value || 'all' } } : {}) },
         params: copied ? clone(prev.params || {}) : params,
       });
-      await API.addEvent(s.id, prev ? 'Received – retest' : 'Received', st.label + (prev ? ` · retest of ${prev.report_no}` : '') + (specApplied ? ` · claims from specification ${specApplied.ref_no}` : ''));
+      await API.addEvent(s.id, prev ? 'Received – retest' : 'Received', st.label + (prev ? ` · retest of ${prev.report_no}` : '') + (specApplied ? ` · claims from specification ${specApplied.ref_no}` : '')
+        + (s.received_at && Math.abs(new Date(s.received_at) - Date.now()) > 10 * 60e3 ? ` · received ${fmtDue(s.received_at)} (registered later)` : '') + ` · due ${fmtDue(s.due_at)}` + (s.due_reason ? ` (TAT extension: ${s.due_reason})` : ''));
       if (prev) API.addEvent(prev.id, 'Retest received', `New report ${s.report_no}`).catch(() => { });
       toast('Sample ' + s.report_no + ' received' + (specApplied ? ` – claims (${specApplied.fields.join(', ')}) taken from specification ${specApplied.ref_no}` : ''));
       location.hash = '#/s/' + s.id;
@@ -1094,6 +1195,8 @@ async function viewSample(id) {
   const [s, res, ev] = await Promise.all([API.getSample(id), API.results(id), API.events(id)]);
   const R = Object.fromEntries(res.map(r => [r.test_id, r]));
   const dec = s.tests.gradeDecimal;
+  // AATCC methods always use decimal grades (5.0, 4.5, 4.0 …) for every buyer
+  const decT = t => !!dec || /AATCC/i.test(t.method || s.tests.sections.find(x => x.tests.some(y => y.id === t.id))?.method || '');
   const ensure = t => { if (!R[t.id]) R[t.id] = { sample_id: id, test_id: t.id, req: clone(t.req || {}), value: null, verdict: null, override: null, comment: '' }; return R[t.id]; };
   allRows(s).forEach(ensure);
   const approving = s.status === 'submitted' && can('approve');   // Head of Lab may correct anything before approving
@@ -1106,8 +1209,8 @@ async function viewSample(id) {
   const valueInput = t => {
     const v = R[t.id].value, a = `data-t="${t.id}" ${editable ? '' : 'disabled'}`;
     switch (t.kind) {
-      case 'grade': return gradeSel(v, `${a} data-v="v" class="big"`, dec);
-      case 'stain': return `<div class="stain">${STAIN.map((f, i) => `<label>${f}${gradeSel(Array.isArray(v) ? v[i] : '', `${a} data-v="${i}"`, dec)}</label>`).join('')}</div>`;
+      case 'grade': return gradeSel(v, `${a} data-v="v" class="big"`, decT(t));
+      case 'stain': return `<div class="stain">${STAIN.map((f, i) => `<label>${f}${gradeSel(Array.isArray(v) ? v[i] : '', `${a} data-v="${i}"`, decT(t))}</label>`).join('')}</div>`;
       case 'eval': return `<div class="seg">${['Satisfactory', 'Not satisfactory'].map(o => `<label><input type="radio" name="ev-${t.id}" ${a} data-v="v" value="${o}" ${v === o ? 'checked' : ''}><span>${o}</span></label>`).join('')}</div>`;
       case 'hand': return `<div class="pair hand"><input ${a} data-v="0" inputmode="decimal" title="Relaxed length" value="${esc(Array.isArray(v) && v[0] != null ? v[0] : (R[t.id].req?.from ?? 10))}"><span>–</span><input ${a} data-v="1" inputmode="decimal" placeholder="stretched to" value="${esc(Array.isArray(v) ? v[1] ?? '' : '')}"><em>${esc(t.unit || 'cm')}</em></div>`;
       case 'text': return `<input ${a} data-v="v" class="big" placeholder="Result (text)" value="${esc(v ?? '')}">`;
@@ -1134,10 +1237,10 @@ async function viewSample(id) {
     return `<div class="trow" id="row-${t.id}">
       <div class="thead"><div><b id="nm-${t.id}">${esc(t.name)}</b>${editable ? ` <button type="button" class="iconbtn" data-act="rename" data-t="${t.id}" title="Rename this test" aria-label="Rename ${esc(t.name)}">✎</button>` : ''} <small id="mt-${t.id}">[${esc(t.method)}]${t.unit ? ' (' + esc(t.unit) + ')' : ''}</small></div>
         <span class="v ${fv ? 'v-' + fv : 'v-none'}" id="vd-${t.id}">${fv || '—'}</span></div>
-      <div class="req"><span class="muted">Requirement</span> <span id="rq-${t.id}" class="rqtext">${esc(sheetReqText(t, r.req, dec))}</span>
+      <div class="req"><span class="muted">Requirement</span> <span id="rq-${t.id}" class="rqtext">${esc(sheetReqText(t, r.req, decT(t)))}</span>
         ${editReq ? `<button type="button" class="link" data-act="edit" data-t="${t.id}">Edit</button><button type="button" class="link bad" data-act="remove" data-t="${t.id}">Remove</button>` : ''}</div>
       ${editReq ? `<div class="reqed ${needReq(t) ? 'open' : ''}" id="re-${t.id}">
-        ${hasReq ? `<div class="grid3">${reqFields(t, r.req, `data-t="${t.id}"`, dec)}</div>` : ''}
+        ${hasReq ? `<div class="grid3">${reqFields(t, r.req, `data-t="${t.id}"`, decT(t))}</div>` : ''}
         <details><summary>Test details (name, method, unit, result type)</summary><div class="grid2">${defFields(t, `data-t="${t.id}"`)}</div>
           <button type="button" class="link bad" data-act="remove" data-t="${t.id}">Remove this test</button></details>
       </div>` : ''}
@@ -1177,7 +1280,7 @@ async function viewSample(id) {
       ${s.job_po || STAGES[s.stage].job !== 'none' ? `<dt>Job / PO</dt><dd>${esc(s.job_po)}</dd>` : ''}<dt>Reference</dt><dd>${esc(s.reference_no)}</dd>
       <dt>Item</dt><dd>${esc(s.item_description)}</dd><dt>Color</dt><dd>${esc(s.color)}</dd>
       <dt>Received</dt><dd>${fmtDT(s.received_at)} ${who(s.received_by) ? '· ' + esc(who(s.received_by)) : ''}</dd>
-      <dt>Due</dt><dd>${fmtDate(s.due_date)}</dd>
+      <dt>Due</dt><dd>${fmtDue(dueOf(s))}${s.due_reason ? `<br><small class="muted">TAT extension: ${esc(s.due_reason)}</small>` : ''}</dd>
     </dl>
     ${s.notes ? `<p class="note">${esc(s.notes)}</p>` : ''}
     <div class="fbtns">${canReg ? `<button type="button" class="btn" data-act="editreg">${ic('edit')} Edit registration (details & test methods)</button>` : ''}${can('receive') && s.status !== 'received' ? `<a class="btn" href="#/new/retest/${s.id}">${ic('plus')} Retest</a>` : ''}</div>
@@ -1276,7 +1379,7 @@ async function viewSample(id) {
         ${fld('reference_no', 'Reference number', s.reference_no)}${fld('machine_no', 'Machine number', s.machine_no)}
         ${fld('item_description', 'Item description', s.item_description)}${fld('color', 'Color', s.color)}
         <label>Priority<select name="priority">${['Normal', 'Urgent'].map(o => `<option ${s.priority === o ? 'selected' : ''}>${o}</option>`).join('')}</select></label>
-        ${fld('due_date', 'Due date', s.due_date ? String(s.due_date).slice(0, 10) : '', 'type="date"')}
+        ${canDue() ? fld('due_at', 'Due date &amp; time', dueOf(s) ? toLocalInput(dueOf(s)) : '', 'type="datetime-local"') + fld('due_reason', 'TAT extension reason (required when the due date changes)', s.due_reason || '') : `<label>Due<input value="${esc(fmtDue(dueOf(s)))}" disabled></label>`}
         <label class="span2">Notes<textarea name="notes" rows="2">${esc(s.notes || '')}</textarea></label>
       </form>
       <h3 class="mt">Test methods</h3><div class="mlist">${methodChecklist('rgm', filter, m => codesNow.has(m.code))}</div>`,
@@ -1284,6 +1387,7 @@ async function viewSample(id) {
         const f = d.querySelector('#rgf'), v = Object.fromEntries(new FormData(f)), st2 = STAGES[v.stage];
         const need = [[st2.job === 'required', 'job_po', 'Job / PO number'], [st2.ref === 'required', 'reference_no', 'Reference number'], [!!st2.machine, 'machine_no', 'Machine number'], [!!st2.sreq, 'sample_req_no', 'Sample request no.']];
         for (const [req, k, label] of need) if (req && !String(v[k] || '').trim()) { toast(label + ' is required for ' + st2.label, true); f.elements[k].focus(); return undefined; }
+        if (canDue() && v.due_at && dueOf(s) && toLocalInput(dueOf(s)) !== v.due_at && !String(v.due_reason || '').trim()) { toast('Enter the TAT extension reason for the new due date', true); f.elements.due_reason.focus(); return undefined; }
         return { v, codes: [...d.querySelectorAll('input[name=rgm]:checked')].map(x => x.value) };
       },
       d => {   // show only the fields the chosen stage uses
@@ -1296,7 +1400,7 @@ async function viewSample(id) {
     if (!out) return;
     const { v, codes } = out, st2 = STAGES[v.stage];
     const patch = {}, changes = [];
-    const LBL = { stage: 'Stage', sample_type: 'Sample / Production', buyer_name: 'Buyer', customer_name: 'Customer', sample_req_no: 'Sample request no.', job_po: 'Job / PO', reference_no: 'Reference', machine_no: 'Machine no.', item_description: 'Item', color: 'Color', priority: 'Priority', due_date: 'Due date', notes: 'Notes' };
+    const LBL = { stage: 'Stage', sample_type: 'Sample / Production', buyer_name: 'Buyer', customer_name: 'Customer', sample_req_no: 'Sample request no.', job_po: 'Job / PO', reference_no: 'Reference', machine_no: 'Machine no.', item_description: 'Item', color: 'Color', priority: 'Priority', notes: 'Notes' };
     Object.keys(LBL).forEach(k => {
       let nv = String(v[k] ?? '').trim(); if (k === 'due_date' && !nv) nv = null;
       if (k === 'job_po' && st2.job === 'none' && !nv) nv = null;
@@ -1307,13 +1411,22 @@ async function viewSample(id) {
     const added = codes.filter(c => !codesNow.has(c));
     const withResults = removed.filter(x => x.tests.some(t => R[t.id] && R[t.id].value != null && R[t.id].value !== ''));
     if (withResults.length && !await ask(`These test methods already have results that will be deleted: ${withResults.map(x => x.title).join(', ')}. Continue?`)) return;
-    if (!changes.length && !removed.length && !added.length) { toast('Nothing changed'); return; }
+    if (!changes.length && !removed.length && !added.length && !(canDue() && v.due_at && (!dueOf(s) || toLocalInput(dueOf(s)) !== v.due_at))) { toast('Nothing changed'); return; }
     const tests = clone(s.tests), params = clone(s.params || {});
     tests.sections = tests.sections.filter(x => !removed.some(r => r.id === x.id));
     const used = new Set(tests.sections.map(x => x.id));
     added.forEach(c => { const sc = snapMethod(S.methods[c], used); tests.sections.push(sc); sc.params.forEach(p => { if (p.def) (params[sc.id] = params[sc.id] || {})[p.key] = p.def; }); });
     if (removed.length) changes.push('Removed: ' + removed.map(x => x.title).join(', '));
     if (added.length) changes.push('Added: ' + added.map(c => S.methods[c]?.title || c).join(', '));
+    // due date: changed by Head / Administrator with a reason, else recalculated when the tests or stage change
+    const oldDue = dueOf(s);
+    if (canDue() && v.due_at && (!oldDue || toLocalInput(oldDue) !== v.due_at)) {
+      const nd = new Date(v.due_at); Object.assign(patch, { due_at: nd.toISOString(), due_date: toLocalInput(nd).slice(0, 10), due_reason: String(v.due_reason).trim() });
+      changes.push(`Due date: ${fmtDue(oldDue)} → ${fmtDue(nd)} (TAT extension: ${String(v.due_reason).trim()})`);
+    } else if ((removed.length || added.length || patch.stage) && !s.due_reason) {
+      const nd = calcDue(s.received_at, v.stage, tests.sections).due;
+      if (!oldDue || +nd !== +oldDue) { Object.assign(patch, { due_at: nd.toISOString(), due_date: toLocalInput(nd).slice(0, 10) }); changes.push(`Due date recalculated: ${fmtDue(oldDue)} → ${fmtDue(nd)}`); }
+    }
     try {
       await flushAll();
       await API.updateSample(id, { ...patch, tests, params });
@@ -1346,7 +1459,7 @@ async function viewSample(id) {
   const recompute = tid => {
     const { t } = findRow(tid), r = R[tid]; if (!t) return;
     r.verdict = evaluate(t, r.req, r.value);
-    $('#rq-' + tid).textContent = sheetReqText(t, r.req, dec);
+    $('#rq-' + tid).textContent = sheetReqText(t, r.req, decT(t));
     const fv = finalVerdict(r), el = $('#vd-' + tid);
     el.textContent = fv || '—'; el.className = 'v ' + (fv ? 'v-' + fv : 'v-none');
     progress();
@@ -1560,7 +1673,8 @@ function rangeBar(t, req, val) {
 async function viewReport(id) {
   page('<div class="loading">Loading…</div>');
   const [s, res] = await Promise.all([API.getSample(id), API.results(id)]);
-  const R = Object.fromEntries(res.map(r => [r.test_id, r])), dec = s.tests.gradeDecimal, tape = s.tests.style === 'tape' || s.stage === 'tape_setting';
+  const R = Object.fromEntries(res.map(r => [r.test_id, r])), dec0 = s.tests.gradeDecimal, tape = s.tests.style === 'tape' || s.stage === 'tape_setting';
+  const decT = (t, sec) => !!dec0 || /AATCC/i.test(t.method || (sec || s.tests.sections.find(x => x.tests.some(y => y.id === t.id)))?.method || '');
   // technician = the person who entered most of the results
   const cnt = {}; res.forEach(r => { if (r.updated_by && r.value !== null && r.value !== undefined) cnt[r.updated_by] = (cnt[r.updated_by] || 0) + 1; });
   const tech = Object.entries(cnt).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
@@ -1590,7 +1704,7 @@ async function viewReport(id) {
         .map(([k, v]) => `<div><span>${esc(k)}</span><b>${esc(v || '—')}</b></div>`).join('')}
     </div>
     ${tape && keyRows.length ? `<div class="keys">${keyRows.map(t => { const r = R[t.id] || {}, fv = finalVerdict(r);
-      return `<div class="key k-${fv || 'none'}"><div class="row-between"><span>${esc(t.name)}</span><em>${fv || '—'}</em></div><b>${esc(valueText(t, r.value, dec) || '—')} <small>${esc(t.unit)}</small></b><small class="muted">${esc(reqText(t, r.req || t.req, dec))}</small>${rangeBar(t, r.req || t.req, r.value)}</div>`; }).join('')}</div>` : ''}
+      return `<div class="key k-${fv || 'none'}"><div class="row-between"><span>${esc(t.name)}</span><em>${fv || '—'}</em></div><b>${esc(valueText(t, r.value, decT(t)) || '—')} <small>${esc(t.unit)}</small></b><small class="muted">${esc(reqText(t, r.req || t.req, decT(t)))}</small>${rangeBar(t, r.req || t.req, r.value)}</div>`; }).join('')}</div>` : ''}
     <div class="rsum"><span><b>${sm.total}</b> tests</span><span class="g"><b>${sm.pass}</b> pass</span><span class="r"><b>${sm.fail}</b> fail</span><span class="d"><b>${sm.data}</b> data</span></div>
     <table class="rt tests">
       <thead><tr><th>Test</th><th>Method</th><th>Requirement</th><th>Result</th><th>Verdict</th></tr></thead>
@@ -1600,7 +1714,7 @@ async function viewReport(id) {
         ${sec.tests.map(t => {
           const r = R[t.id] || { req: t.req }, fv = finalVerdict(r);
           return `<tr><td>${esc(t.name)}${t.unit ? ` <small>(${esc(t.unit)})</small>` : ''}${t.kind === 'stain' ? '<br><small>Ace / Cot / Nyl / Pol / Acr / Wool</small>' : ''}${r.comment ? `<br><small class="cm">${esc(r.comment)}</small>` : ''}</td>
-            <td>${esc(t.method || sec.method)}</td><td>${esc(reqText(t, r.req || t.req, dec))}</td><td class="res">${esc(valueText(t, r.value, dec))}</td>
+            <td>${esc(t.method || sec.method)}</td><td>${esc(reqText(t, r.req || t.req, decT(t, sec)))}</td><td class="res">${esc(valueText(t, r.value, decT(t, sec)))}</td>
             <td>${fv ? `<span class="v v-${fv}">${fv}</span>` : ''}</td></tr>`;
         }).join('')}`).join('')}
       </tbody>
@@ -1742,6 +1856,9 @@ function secEditorHtml(sec, si, dec, list) {
     <div class="grid3"><label>Test method name<input data-s="${si}" data-sf="title" value="${esc(sec.title)}"></label>
       <label>Standard / method no.<input data-s="${si}" data-sf="method" value="${esc(sec.method || '')}"></label>
       <label>Category (report heading)<input data-s="${si}" data-sf="cat" list="catlist" value="${esc(sec.cat || '')}"></label></div>
+    ${!list ? (() => { const tt = tatOf(sec); return `<div class="grid3"><label>TAT – testing time (hours)<input data-s="${si}" data-sf="tat" inputmode="decimal" value="${esc(sec.tat ?? tt.h)}"></label>
+      <label>Overnight test<select data-s="${si}" data-sf="overnight"><option value="" ${tt.overnight ? '' : 'selected'}>No – runs in lab hours</option><option value="1" ${tt.overnight ? 'selected' : ''}>Yes – counted as one whole day</option></select></label>
+      <p class="muted small">Used to set the due date when a request is received (lab 07:00–19:00, closed Friday, +1 h administration).</p></div>`; })() : ''}
     <p class="muted small">Test conditions (name – default value)</p>
     ${(sec.params || []).map((p, pi) => `<div class="condrow"><input data-s="${si}" data-pi="${pi}" data-pf="label" value="${esc(p.label)}"><input data-s="${si}" data-pi="${pi}" data-pf="def" placeholder="default" value="${esc(p.def || '')}"><button class="link bad" data-delp="${si}_${pi}">Remove</button></div>`).join('')}
     <button class="btn small" data-addp="${si}">+ Add condition</button>
@@ -1758,7 +1875,7 @@ async function secEditorChange(e, secs, draw) {
   // text edits update the page in place: redrawing here would swallow a click on Save
   const el = e.target, val = el.type === 'checkbox' ? el.checked : el.value, d = el.dataset;
   if (d.sf) {
-    const sec = secs[+d.s]; sec[d.sf] = val;
+    const sec = secs[+d.s]; sec[d.sf] = d.sf === 'tat' ? num(val) : d.sf === 'overnight' ? !!val : val;
     const h = $('#sh-' + d.s); if (h) h.innerHTML = `${esc(sec.title)} ${sec.method ? `<small>[${esc(sec.method)}]</small>` : ''}`;
     return true;
   }
@@ -1973,7 +2090,7 @@ async function viewMethodEdit(code) {
     if (b.id === 'mcancel') { location.hash = '#/methods'; return; }
     if (b.id === 'mcopy') { await newMethod(code); return; }
     if (b.id === 'msave') {
-      const data = { cat: m.cat, title: m.title, method: m.method, params: m.params || [], tests: m.tests, ...(m.stage ? { stage: m.stage } : {}) };
+      const data = { cat: m.cat, title: m.title, method: m.method, params: m.params || [], tests: m.tests, ...(m.stage ? { stage: m.stage } : {}), ...(m.tat != null ? { tat: num(m.tat) } : {}), ...(m.overnight !== undefined ? { overnight: !!m.overnight } : {}) };
       try { await API.saveMethod({ code, name: m.title, data, active: m.active !== false }); await loadFormats(); toast('Test method saved'); location.hash = '#/methods'; } catch (er) { toast(errMsg(er), true); }
       return;
     }
@@ -2711,6 +2828,8 @@ const HELP = [
     ['How report numbers are made', 'NAE + year (26) + SR / PR / ES / EP / TS (request type) + day of the year (001–366) + number that day (001…), e.g. NAE26PR353001', '#/', ''],
     ['Delete a test request', 'Test sheet → Delete request (bottom bar) → reason. Only before it is submitted for approval. The log is under Users & rights → Deleted test requests', '#/', 'delete_req'],
     ['E-signatures', 'Administrator: Users & rights → each person → Upload signature (a photo or scan of the signature, ideally on white or transparent). It prints on the test report: Tested by (Laboratory Technician) and Approved by (Head of the Laboratory)', '#/users', 'users'],
+    ['Register a request for an earlier date', 'Receive sample → Received date & time: pick the earlier date and time. The report number and due date follow that date', '#/new', 'receive'],
+    ['Due date (TAT)', 'Set automatically from the test methods (Test methods → TAT hours / Overnight). Head of Laboratory / Administrator: change it on Receive sample or Edit registration with a TAT extension reason', '#/new', 'receive'],
     ['Edit registration (go back to receiving)', 'Open the sample → Edit registration: change stage, buyer, numbers, item details and tick / untick test methods', '#/', 'edit_req'],
     ['Correct results during approval', 'Head of Lab / Administrator: open a submitted report → change results, requirements, tests or registration, then Approve', '#/', 'approve'],
     ['Joint allowance on a specification', 'Specifications → open / new → Width, weight and picks → Joints: choose Product item and Packing method; the agreed rate is filled in. Specifications → Joint allowance shows the definitions and master table', '#/joints', ''],

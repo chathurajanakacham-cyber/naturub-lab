@@ -268,5 +268,24 @@
     ],
   };
 
-  window.LAB = { PACKINGS, JOINTS, YARN_SEED, FIBERS, METHODS, TEMPLATES, LIBRARY, PRESETS, STAGES, CATS, EXTRA, GRADES, STAIN };
+  /* ---- Turn-around time (TAT) per test method, hours of testing (laboratory TAT table) ----
+     overnight: runs overnight – counted as one whole day; started only when received before 16:00
+     and when the next day is a working day.  Values marked * are not in the TAT table (estimates – edit in Test methods). */
+  const TAT = {
+    WEIGHT: { h: 0.25 }, WIDTH: { h: 0.25 }, HAND: { h: 0.25 }, PICKS: { h: 0.25 },          // * physical checks
+    STRETCH_ASTM: { h: 2.5 }, STRETCH_ISO: { h: 2.5 }, STRETCH_LTD06: { h: 2.5 },             // Stretch & Recovery – any standard
+    TAPE_ASTM: { h: 2.5 }, TAPE_ISO: { h: 2.5 },
+    LAUNDER_ISO6330: { h: 2 }, LAUNDER_AATCC135: { h: 4 }, APPEAR_AATCC143: { h: 4 },          // Dimensional stability (* appearance = AATCC)
+    CROCK_AATCC8: { h: 0.5 }, RUB_ISOX12: { h: 0.5 },                                          // Rubbing / crocking
+    WASH_ISOC06: { h: 1.5 }, WASH_AATCC61: { h: 1.5 },                                         // Washing
+    WATER_ISOE01: { h: 6 }, WATER_AATCC107: { h: 22, overnight: true },                        // Water
+    PERSP_ISOE04: { h: 7 }, PERSP_AATCC15: { h: 10 },                                          // Perspiration
+    PHENOLIC_ISOX18: { h: 22, overnight: true },                                               // Phenolic yellowing
+    FIBER_AATCC20A: { h: 2 },                                                                  // * fiber analysis
+  };
+  // Laboratory hours: 07:00 – 19:00, closed on Friday; 1 hour for administration; long tests start next day after 16:00
+  const LAB_TIME = { open: 7, close: 19, closedDays: [5], buffer: 1, lateAfter: 16 };
+  METHODS.forEach(m => { const t = TAT[m.code]; if (t) { m.tat = t.h; m.overnight = !!t.overnight; } });
+
+  window.LAB = { TAT, LAB_TIME, PACKINGS, JOINTS, YARN_SEED, FIBERS, METHODS, TEMPLATES, LIBRARY, PRESETS, STAGES, CATS, EXTRA, GRADES, STAIN };
 })();
