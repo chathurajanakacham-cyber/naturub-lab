@@ -577,8 +577,9 @@ function demoApi() {
     async updateSample(id, patch) {
       const s = load().samples.find(x => x.id === id);
       if (s.status === 'approved' && !can('reopen')) throw new Error('Report is approved and locked');
-      if (patch.status === 'submitted' && s.status !== 'submitted') { patch.tested_by = me.id; patch.tested_at = new Date().toISOString(); }
-      if (patch.status === 'approved' && s.status !== 'approved') { patch.approved_by = me.id; patch.approved_at = new Date().toISOString(); }
+      const okAt = (v, min) => (v && new Date(v) <= new Date(Date.now() + 5 * 60e3) && (!min || new Date(v) >= new Date(+new Date(min) - 60e3)) ? v : new Date().toISOString());
+      if (patch.status === 'submitted' && s.status !== 'submitted') { patch.tested_by = me.id; patch.tested_at = okAt(patch.tested_at, s.received_at); }
+      if (patch.status === 'approved' && s.status !== 'approved') { patch.approved_by = me.id; patch.approved_at = okAt(patch.approved_at, patch.tested_at || s.tested_at || s.received_at); }
       Object.assign(s, patch, { updated_at: new Date().toISOString() }); save(); return clone(s);
     },
     async results(id) { return clone(Object.values(load().results[id] || {})); },
@@ -1427,9 +1428,10 @@ async function viewSample(id) {
     }
     $('#acts').innerHTML = h;
     $('#submit') && ($('#submit').onclick = async () => {
-      if (!await ask(`Submit ${s.report_no} for approval with overall result ${ov}? Results will be locked.`)) return;
+      const w = await askWhen(`Submit ${esc(s.report_no)} for approval – overall ${esc(ov)}? Results will be locked.`, 'Testing completed on', s.received_at ? new Date(s.received_at) : null, 'the received date');
+      if (!w) return;
       await flushAll();
-      await changeStatus({ status: 'submitted', overall: ov, remarks: $('#remarks').value, summary: summaryOf(s.tests.sections, R), tests: s.tests }, 'Submitted for approval', ov);
+      await changeStatus({ status: 'submitted', overall: ov, remarks: $('#remarks').value, summary: summaryOf(s.tests.sections, R), tests: s.tests, tested_at: w.toISOString() }, 'Submitted for approval', ov + whenNote(w));
     });
     $('#delreq') && ($('#delreq').onclick = async () => {
       const reason = await modal(`<h3>Delete test request ${esc(s.report_no)}?</h3><p class="muted small">The request, its results, photos and history are removed. Only requests not yet submitted for approval can be deleted. The deletion and your reason are kept in the deletion log.</p>
@@ -1439,13 +1441,30 @@ async function viewSample(id) {
       try { await API.deleteRequest(id, reason); toast(`Test request ${s.report_no} deleted`); location.hash = '#/'; } catch (er) { toast(errMsg(er), true); }
     });
     $('#approve') && ($('#approve').onclick = async () => {
-      const o = ov || s.overall; if (!await ask('Approve report ' + s.report_no + ' (' + o + ')?')) return;
+      const o = ov || s.overall;
+      const w = await askWhen(`Approve report ${esc(s.report_no)} (${esc(o)})?`, 'Report approved on', s.tested_at ? new Date(s.tested_at) : s.received_at ? new Date(s.received_at) : null, s.tested_at ? 'the submitted date' : 'the received date');
+      if (!w) return;
       await flushAll();
-      await changeStatus({ status: 'approved', overall: o, remarks: $('#remarks').value, summary: summaryOf(s.tests.sections, R), tests: s.tests }, 'Approved', o);
+      await changeStatus({ status: 'approved', overall: o, remarks: $('#remarks').value, summary: summaryOf(s.tests.sections, R), tests: s.tests, approved_at: w.toISOString() }, 'Approved', o + whenNote(w));
     });
     $('#ret') && ($('#ret').onclick = async () => { const n = await ask('What needs to be corrected?', true); if (n) await changeStatus({ status: 'returned', return_note: n }, 'Returned', n); });
     $('#reopen') && ($('#reopen').onclick = async () => { const n = await ask('Reason for re-opening?', true); if (n) await changeStatus({ status: 'testing' }, 'Re-opened', n); });
   };
+  /* confirm Submit / Approve with the date & time it was done (earlier dates allowed for entering past reports) */
+  const askWhen = async (title, label, notBefore, notBeforeLbl) => {
+    const nowV = toLocalInput(new Date()), due = dueOf(s);
+    const out = await modal(`<h3>${title}</h3>
+      <label>${label}<input type="datetime-local" id="when" value="${nowV}" max="${nowV}" ${notBefore ? `min="${toLocalInput(notBefore)}"` : ''}></label>
+      <p class="muted small">Leave it as now for today's work. For a report done earlier, pick the real date and time – the turnaround (TAT) is counted from it.${notBefore ? ` Not earlier than ${notBeforeLbl} (${fmtDue(notBefore)}).` : ''}</p>
+      ${due && due < new Date() ? `<button type="button" class="btn small" id="usedue">Use the due date: ${esc(fmtDue(due))}</button>` : ''}`,
+      d => { const v = d.querySelector('#when').value; if (!v) return undefined; const w = new Date(v);
+        if (w > new Date(Date.now() + 5 * 60e3)) { toast('The date cannot be in the future', true); return undefined; }
+        if (notBefore && w < new Date(+notBefore - 60e3)) { toast(`Not earlier than ${notBeforeLbl}: ${fmtDue(notBefore)}`, true); return undefined; }
+        return w; },
+      d => { const b = d.querySelector('#usedue'); if (b) b.onclick = () => { d.querySelector('#when').value = toLocalInput(due); }; });
+    return out || null;
+  };
+  const whenNote = w => (Math.abs(w - Date.now()) > 10 * 60e3 ? ` · done on ${fmtDue(w)} (entered later)` : '');
   const changeStatus = async (patch, action, note) => {
     try { await API.updateSample(id, patch); await API.addEvent(id, action, note); toast(action); viewSample(id); }
     catch (er) { toast(errMsg(er), true); }
@@ -2951,7 +2970,7 @@ const HELP = [
     ['Delete a test request', 'Test sheet → Delete request (bottom bar) → reason. Only before it is submitted for approval. The log is under Users & rights → Deleted test requests', '#/', 'delete_req'],
     ['E-signatures', 'Administrator: Users & rights → each person → Upload signature (a photo or scan of the signature, ideally on white or transparent). It prints on the test report: Tested by (Laboratory Technician) and Approved by (Head of the Laboratory)', '#/users', 'users'],
     ['Test groups (combine similar tests in reports)', 'Test groups → Arrange test groups: name a group and tick its test methods (e.g. all Stretch & Recovery). “Most failed tests” and “Tests by test group” in Summary reports count each group together', '#/groups', 'reports'],
-    ['Register a request for an earlier date', 'Receive sample → Received date & time: pick the earlier date and time. The report number and due date follow that date', '#/new', 'receive'],
+    ['Register a request for an earlier date', 'Receive sample → Received date & time: pick the earlier date and time. The report number and due date follow that date. Submit for approval and Approve also ask for the date & time the work was done', '#/new', 'receive'],
     ['Due date (TAT)', 'Set automatically from the test methods (Test methods → TAT hours / Overnight). Head of Laboratory / Administrator: change it on Receive sample or Edit registration with a TAT extension reason', '#/new', 'receive'],
     ['Edit registration (go back to receiving)', 'Open the sample → Edit registration: change stage, buyer, numbers, item details and tick / untick test methods', '#/', 'edit_req'],
     ['Correct results during approval', 'Head of Lab / Administrator: open a submitted report → change results, requirements, tests or registration, then Approve', '#/', 'approve'],

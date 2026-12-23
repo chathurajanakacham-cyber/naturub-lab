@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 16
+--  Supabase database schema  –  version 17
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -288,11 +288,23 @@ begin
      and not public.has_right('submit') then
     raise exception 'You do not have the right to submit reports for approval';
   end if;
-  if new.status = 'approved' and old.status <> 'approved' then
-    new.approved_by := auth.uid();  new.approved_at := now();
-  end if;
+  -- submit / approve: now, or an earlier date & time given by the app (entering past reports);
+  -- never in the future, never before the previous step
   if new.status = 'submitted' and old.status <> 'submitted' then
-    new.tested_by := auth.uid();    new.tested_at := now();
+    new.tested_by := auth.uid();
+    if new.tested_at is null or new.tested_at > now() + interval '5 minutes' then
+      new.tested_at := now();
+    elsif new.tested_at < old.received_at - interval '1 minute' then
+      raise exception 'The testing date cannot be before the received date';
+    end if;
+  end if;
+  if new.status = 'approved' and old.status <> 'approved' then
+    new.approved_by := auth.uid();
+    if new.approved_at is null or new.approved_at > now() + interval '5 minutes' then
+      new.approved_at := now();
+    elsif new.approved_at < coalesce(new.tested_at, old.received_at) - interval '1 minute' then
+      raise exception 'The approval date cannot be before the testing date';
+    end if;
   end if;
   return new;
 end $$;
