@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 18
+--  Supabase database schema  –  version 19
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -308,7 +308,8 @@ begin
   end if;
   -- correcting dates later: only the Head of Laboratory / Administrator; dates stay in order and not in the future
   if auth.uid() is not null and not public.has_role(array['admin','head']) and (
-       new.received_at is distinct from old.received_at
+       (new.received_at is distinct from old.received_at
+        and not (old.status in ('received','testing','returned') and (public.has_right('receive') or public.has_right('edit_req'))))
     or (new.tested_at is distinct from old.tested_at and not (new.status = 'submitted' and old.status <> 'submitted'))
     or (new.approved_at is distinct from old.approved_at and not (new.status = 'approved' and old.status <> 'approved'))) then
     raise exception 'Only the Head of Laboratory or the Administrator can correct dates';
@@ -323,6 +324,12 @@ begin
     if new.approved_at < coalesce(new.tested_at, new.received_at) - interval '1 minute' then
       raise exception 'The approval date cannot be before the testing date';
     end if;
+  end if;
+  -- received date moved to another day on an open request (Edit registration): new report number for that day
+  if new.received_at is distinct from old.received_at and old.status in ('received','testing','returned')
+     and new.report_no is not distinct from old.report_no
+     and (new.received_at at time zone 'Africa/Cairo')::date <> (old.received_at at time zone 'Africa/Cairo')::date then
+    new.report_no := public.next_report_no(new.stage, (new.received_at at time zone 'Africa/Cairo')::date);
   end if;
   return new;
 end $$;

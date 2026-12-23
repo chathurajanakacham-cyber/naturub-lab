@@ -580,7 +580,12 @@ function demoApi() {
       const okAt = (v, min) => (v && new Date(v) <= new Date(Date.now() + 5 * 60e3) && (!min || new Date(v) >= new Date(+new Date(min) - 60e3)) ? v : new Date().toISOString());
       if (patch.status === 'submitted' && s.status !== 'submitted') { patch.tested_by = me.id; patch.tested_at = okAt(patch.tested_at, s.received_at); }
       if (patch.status === 'approved' && s.status !== 'approved') { patch.approved_by = me.id; patch.approved_at = okAt(patch.approved_at, patch.tested_at || s.tested_at || s.received_at); }
-      if (['received_at', 'tested_at', 'approved_at'].some(k => k in patch && patch[k] !== s[k]) && !patch.status && !FULL_ACCESS.includes(S.profile?.role)) throw new Error('Only the Head of Laboratory or the Administrator can correct dates');
+      const openNow = ['received', 'testing', 'returned'].includes(s.status);
+      if ((['tested_at', 'approved_at'].some(k => k in patch && patch[k] !== s[k]) || ('received_at' in patch && patch.received_at !== s.received_at && !openNow)) && !patch.status && !FULL_ACCESS.includes(S.profile?.role)) throw new Error('Only the Head of Laboratory or the Administrator can correct dates');
+      if ('received_at' in patch && openNow && cairoDay(patch.received_at).key !== cairoDay(s.received_at).key) {   // new day → new report number
+        const d = load(), day = cairoDay(patch.received_at).key; d.counters = d.counters || {}; d.counters[day] = (d.counters[day] || 0) + 1;
+        patch.report_no = makeReportNo(patch.stage || s.stage, patch.received_at, d.counters[day]);
+      }
       Object.assign(s, patch, { updated_at: new Date().toISOString() }); save(); return clone(s);
     },
     async results(id) { return clone(Object.values(load().results[id] || {})); },
@@ -1511,6 +1516,8 @@ async function viewSample(id) {
 
   /* --- edit registration (back to the receiving step) --- */
   const editRegistration = async () => {
+    // the received time can be corrected while the request is open; after submission only by the Head / Administrator
+    const canRecvEdit = OPEN.includes(s.status) || canDue();
     const tape = s.stage === 'tape_setting';
     const filter = m => (tape ? (m.stage === 'tape_setting' || !m.stage) : !m.stage);
     const codesNow = new Set(s.tests.sections.map(x => x.code).filter(Boolean));
@@ -1524,6 +1531,7 @@ async function viewSample(id) {
         ${fld('buyer_name', 'Buyer name', s.buyer_name)}${fld('customer_name', 'Customer name', s.customer_name)}
         ${fld('sample_req_no', 'Sample request no.', s.sample_req_no)}${fld('job_po', 'Job / PO number', s.job_po)}
         ${fld('reference_no', 'Reference number', s.reference_no)}${fld('machine_no', 'Machine number', s.machine_no)}
+        ${canRecvEdit ? fld('received_at', 'Received date &amp; time', toLocalInput(new Date(s.received_at)), `type="datetime-local" max="${toLocalInput(new Date())}"`) : `<label>Received<input value="${esc(fmtDue(s.received_at))}" disabled></label>`}
         ${fld('item_description', 'Item description', s.item_description)}${fld('color', 'Color', s.color)}
         <label>Priority<select name="priority">${['Normal', 'Urgent'].map(o => `<option ${s.priority === o ? 'selected' : ''}>${o}</option>`).join('')}</select></label>
         ${canDue() ? fld('due_at', 'Due date &amp; time', dueOf(s) ? toLocalInput(dueOf(s)) : '', 'type="datetime-local"') + fld('due_reason', 'TAT extension reason (required when the due date changes)', s.due_reason || '') : `<label>Due<input value="${esc(fmtDue(dueOf(s)))}" disabled></label>`}
@@ -1534,6 +1542,9 @@ async function viewSample(id) {
         const f = d.querySelector('#rgf'), v = Object.fromEntries(new FormData(f)), st2 = STAGES[v.stage];
         const need = [[st2.job === 'required', 'job_po', 'Job / PO number'], [st2.ref === 'required', 'reference_no', 'Reference number'], [!!st2.machine, 'machine_no', 'Machine number'], [!!st2.sreq, 'sample_req_no', 'Sample request no.']];
         for (const [req, k, label] of need) if (req && !String(v[k] || '').trim()) { toast(label + ' is required for ' + st2.label, true); f.elements[k].focus(); return undefined; }
+        if (canRecvEdit && v.received_at) { const rv = new Date(v.received_at);
+          if (rv > new Date(Date.now() + 5 * 60e3)) { toast('The received date cannot be in the future', true); f.elements.received_at.focus(); return undefined; }
+          if (s.tested_at && rv > new Date(s.tested_at)) { toast('The received date cannot be after the testing date (' + fmtDue(s.tested_at) + ')', true); f.elements.received_at.focus(); return undefined; } }
         if (canDue() && v.due_at && dueOf(s) && toLocalInput(dueOf(s)) !== v.due_at && !String(v.due_reason || '').trim()) { toast('Enter the TAT extension reason for the new due date', true); f.elements.due_reason.focus(); return undefined; }
         return { v, codes: [...d.querySelectorAll('input[name=rgm]:checked')].map(x => x.value) };
       },
@@ -1554,11 +1565,16 @@ async function viewSample(id) {
       const ov2 = s[k] == null || s[k] === '' ? (k === 'due_date' ? null : '') : String(s[k]).slice(0, k === 'due_date' ? 10 : undefined);
       if ((nv ?? '') !== (ov2 ?? '')) { patch[k] = nv === '' ? null : nv; changes.push(`${LBL[k]}: ${k === 'stage' ? STAGES[s[k]].label + ' → ' + st2.label : (ov2 || '—') + ' → ' + (nv || '—')}`); }
     });
+    let newRecv = null;
+    if (canRecvEdit && v.received_at && toLocalInput(new Date(s.received_at)) !== v.received_at) {
+      newRecv = new Date(v.received_at); patch.received_at = newRecv.toISOString();
+      changes.push(`Received: ${fmtDue(s.received_at)} → ${fmtDue(newRecv)}`);
+    }
     const removed = s.tests.sections.filter(x => x.code && filter(S.methods[x.code] || {}) && !codes.includes(x.code));
     const added = codes.filter(c => !codesNow.has(c));
     const withResults = removed.filter(x => x.tests.some(t => R[t.id] && R[t.id].value != null && R[t.id].value !== ''));
     if (withResults.length && !await ask(`These test methods already have results that will be deleted: ${withResults.map(x => x.title).join(', ')}. Continue?`)) return;
-    if (!changes.length && !removed.length && !added.length && !(canDue() && v.due_at && (!dueOf(s) || toLocalInput(dueOf(s)) !== v.due_at))) { toast('Nothing changed'); return; }
+    if (!changes.length && !newRecv && !removed.length && !added.length && !(canDue() && v.due_at && (!dueOf(s) || toLocalInput(dueOf(s)) !== v.due_at))) { toast('Nothing changed'); return; }
     const tests = clone(s.tests), params = clone(s.params || {});
     tests.sections = tests.sections.filter(x => !removed.some(r => r.id === x.id));
     const used = new Set(tests.sections.map(x => x.id));
@@ -1570,15 +1586,18 @@ async function viewSample(id) {
     if (canDue() && v.due_at && (!oldDue || toLocalInput(oldDue) !== v.due_at)) {
       const nd = new Date(v.due_at); Object.assign(patch, { due_at: nd.toISOString(), due_date: toLocalInput(nd).slice(0, 10), due_reason: String(v.due_reason).trim() });
       changes.push(`Due date: ${fmtDue(oldDue)} → ${fmtDue(nd)} (TAT extension: ${String(v.due_reason).trim()})`);
-    } else if ((removed.length || added.length || patch.stage) && !s.due_reason) {
-      const nd = calcDue(s.received_at, v.stage, tests.sections).due;
+    } else if ((removed.length || added.length || patch.stage || newRecv) && !s.due_reason) {
+      const nd = calcDue(newRecv || s.received_at, v.stage, tests.sections).due;
       if (!oldDue || +nd !== +oldDue) { Object.assign(patch, { due_at: nd.toISOString(), due_date: toLocalInput(nd).slice(0, 10) }); changes.push(`Due date recalculated: ${fmtDue(oldDue)} → ${fmtDue(nd)}`); }
     }
     try {
       await flushAll();
       await API.updateSample(id, { ...patch, tests, params });
       removed.forEach(x => x.tests.forEach(t => API.deleteResult(id, t.id).catch(() => { })));
+      const after = await API.getSample(id);
+      if (after.report_no !== s.report_no) changes.push(`Report number ${s.report_no} → ${after.report_no} (new received day)`);
       await API.addEvent(id, approving ? 'Registration changed during approval' : 'Registration changed', changes.join(' · '));
+      if (after.report_no !== s.report_no) toast(`New report number ${after.report_no} for the new received day`);
       toast('Registration updated'); viewSample(id);
     } catch (er) { toast('Not saved: ' + errMsg(er), true); }
   };
