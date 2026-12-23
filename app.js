@@ -580,6 +580,7 @@ function demoApi() {
       const okAt = (v, min) => (v && new Date(v) <= new Date(Date.now() + 5 * 60e3) && (!min || new Date(v) >= new Date(+new Date(min) - 60e3)) ? v : new Date().toISOString());
       if (patch.status === 'submitted' && s.status !== 'submitted') { patch.tested_by = me.id; patch.tested_at = okAt(patch.tested_at, s.received_at); }
       if (patch.status === 'approved' && s.status !== 'approved') { patch.approved_by = me.id; patch.approved_at = okAt(patch.approved_at, patch.tested_at || s.tested_at || s.received_at); }
+      if (['received_at', 'tested_at', 'approved_at'].some(k => k in patch && patch[k] !== s[k]) && !patch.status && !FULL_ACCESS.includes(S.profile?.role)) throw new Error('Only the Head of Laboratory or the Administrator can correct dates');
       Object.assign(s, patch, { updated_at: new Date().toISOString() }); save(); return clone(s);
     },
     async results(id) { return clone(Object.values(load().results[id] || {})); },
@@ -1426,6 +1427,7 @@ async function viewSample(id) {
     } else if (s.status === 'approved') {
       h = `<span>Approved by <b>${esc(who(s.approved_by))}</b> on ${fmtDT(s.approved_at)}.</span>${can('reopen') ? '<button class="btn" id="reopen">Re-open</button>' : ''}`;
     }
+    if (['submitted', 'approved'].includes(s.status) && canDue()) h += `<button class="btn" id="fixdates">${ic('edit')} Correct dates</button>`;
     $('#acts').innerHTML = h;
     $('#submit') && ($('#submit').onclick = async () => {
       const w = await askWhen(`Submit ${esc(s.report_no)} for approval – overall ${esc(ov)}? Results will be locked.`, 'Testing completed on', s.received_at ? new Date(s.received_at) : null, 'the received date');
@@ -1442,10 +1444,27 @@ async function viewSample(id) {
     });
     $('#approve') && ($('#approve').onclick = async () => {
       const o = ov || s.overall;
-      const w = await askWhen(`Approve report ${esc(s.report_no)} (${esc(o)})?`, 'Report approved on', s.tested_at ? new Date(s.tested_at) : s.received_at ? new Date(s.received_at) : null, s.tested_at ? 'the submitted date' : 'the received date');
-      if (!w) return;
+      const ds = await askDates(`Approve report ${esc(s.report_no)} (${esc(o)})?`,
+        [['received_at', 'Received on', s.received_at ? new Date(s.received_at) : null], ['tested_at', 'Testing completed on', s.tested_at ? new Date(s.tested_at) : null], ['approved_at', 'Report approved on', null]],
+        'For today\'s approval just press OK. For a past report, set the real dates – the testing date can be corrected here too.');
+      if (!ds) return;
+      const w = ds.approved_at, ch = [];
+      const patch = { status: 'approved', overall: o, remarks: $('#remarks').value, summary: summaryOf(s.tests.sections, R), tests: s.tests, approved_at: w.toISOString() };
+      if (s.tested_at && Math.abs(ds.tested_at - new Date(s.tested_at)) > 60e3) { patch.tested_at = ds.tested_at.toISOString(); ch.push(`testing date ${fmtDue(s.tested_at)} → ${fmtDue(ds.tested_at)}`); }
+      if (s.received_at && Math.abs(ds.received_at - new Date(s.received_at)) > 60e3) { patch.received_at = ds.received_at.toISOString(); ch.push(`received date ${fmtDue(s.received_at)} → ${fmtDue(ds.received_at)}`); }
       await flushAll();
-      await changeStatus({ status: 'approved', overall: o, remarks: $('#remarks').value, summary: summaryOf(s.tests.sections, R), tests: s.tests, approved_at: w.toISOString() }, 'Approved', o + whenNote(w));
+      await changeStatus(patch, 'Approved', o + whenNote(w) + (ch.length ? ' · ' + ch.join(' · ') : ''));
+    });
+    $('#fixdates') && ($('#fixdates').onclick = async () => {
+      const rows = [['received_at', 'Received on', new Date(s.received_at)], ['tested_at', 'Testing completed on', s.tested_at ? new Date(s.tested_at) : new Date(s.received_at)]];
+      if (s.status === 'approved') rows.push(['approved_at', 'Report approved on', s.approved_at ? new Date(s.approved_at) : new Date()]);
+      const ds = await askDates(`Correct the dates of ${esc(s.report_no)}`, rows, 'Head of Laboratory / Administrator: use this for reports entered after the work was done. The report number does not change.');
+      if (!ds) return;
+      const patch = {}, ch = [];
+      const lbl = { received_at: 'Received', tested_at: 'Testing completed', approved_at: 'Approved' };
+      Object.entries(ds).forEach(([k, v]) => { if (!s[k] || Math.abs(v - new Date(s[k])) > 60e3) { patch[k] = v.toISOString(); ch.push(`${lbl[k]}: ${fmtDue(s[k])} → ${fmtDue(v)}`); } });
+      if (!ch.length) return toast('Nothing changed');
+      await changeStatus(patch, 'Dates corrected', ch.join(' · '));
     });
     $('#ret') && ($('#ret').onclick = async () => { const n = await ask('What needs to be corrected?', true); if (n) await changeStatus({ status: 'returned', return_note: n }, 'Returned', n); });
     $('#reopen') && ($('#reopen').onclick = async () => { const n = await ask('Reason for re-opening?', true); if (n) await changeStatus({ status: 'testing' }, 'Re-opened', n); });
@@ -1462,6 +1481,26 @@ async function viewSample(id) {
         if (notBefore && w < new Date(+notBefore - 60e3)) { toast(`Not earlier than ${notBeforeLbl}: ${fmtDue(notBefore)}`, true); return undefined; }
         return w; },
       d => { const b = d.querySelector('#usedue'); if (b) b.onclick = () => { d.querySelector('#when').value = toLocalInput(due); }; });
+    return out || null;
+  };
+  // dates dialog: rows = [[key, label, value]] in time order; each date not before the one above, none in the future
+  const askDates = async (title, rows, intro) => {
+    const nowV = toLocalInput(new Date()), due = dueOf(s);
+    const out = await modal(`<h3>${title}</h3>${intro ? `<p class="muted small">${intro}</p>` : ''}
+      ${rows.map(([k, l, v]) => `<label>${l}<input type="datetime-local" data-dk="${k}" value="${v ? toLocalInput(v) : nowV}" max="${nowV}"></label>`).join('')}
+      <p class="muted small">Each date must be on or after the one above it, and not in the future. The turnaround (TAT) is counted from these dates.</p>
+      ${due && due < new Date() && rows.some(r => r[0] === 'approved_at') ? `<button type="button" class="btn small" id="usedue">Approval = due date: ${esc(fmtDue(due))}</button>` : ''}`,
+      d => {
+        const vals = rows.map(([k, l]) => [k, l, d.querySelector(`[data-dk="${k}"]`).value]);
+        if (vals.some(x => !x[2])) return undefined;
+        let prevD = null, prevL = '';
+        for (const [k, l, v] of vals) { const w = new Date(v);
+          if (w > new Date(Date.now() + 5 * 60e3)) { toast('Dates cannot be in the future', true); return undefined; }
+          if (prevD && w < new Date(+prevD - 60e3)) { const nm = { 'Received on': 'received date', 'Testing completed on': 'testing date', 'Report approved on': 'approval date' }; toast(`The ${nm[l] || l} cannot be before the ${nm[prevL] || prevL}`, true); return undefined; }
+          prevD = w; prevL = l; }
+        return Object.fromEntries(vals.map(([k, , v]) => [k, new Date(v)]));
+      },
+      d => { const b = d.querySelector('#usedue'); if (b) b.onclick = () => { d.querySelector('[data-dk="approved_at"]').value = toLocalInput(due); }; });
     return out || null;
   };
   const whenNote = w => (Math.abs(w - Date.now()) > 10 * 60e3 ? ` · done on ${fmtDue(w)} (entered later)` : '');
@@ -2971,6 +3010,7 @@ const HELP = [
     ['E-signatures', 'Administrator: Users & rights → each person → Upload signature (a photo or scan of the signature, ideally on white or transparent). It prints on the test report: Tested by (Laboratory Technician) and Approved by (Head of the Laboratory)', '#/users', 'users'],
     ['Test groups (combine similar tests in reports)', 'Test groups → Arrange test groups: name a group and tick its test methods (e.g. all Stretch & Recovery). “Most failed tests” and “Tests by test group” in Summary reports count each group together', '#/groups', 'reports'],
     ['Register a request for an earlier date', 'Receive sample → Received date & time: pick the earlier date and time. The report number and due date follow that date. Submit for approval and Approve also ask for the date & time the work was done', '#/new', 'receive'],
+    ['Correct dates of a past report', 'Head of Laboratory / Administrator: open a submitted or approved report → Correct dates: received, testing completed and approved date & time', '#/', 'approve'],
     ['Due date (TAT)', 'Set automatically from the test methods (Test methods → TAT hours / Overnight). Head of Laboratory / Administrator: change it on Receive sample or Edit registration with a TAT extension reason', '#/new', 'receive'],
     ['Edit registration (go back to receiving)', 'Open the sample → Edit registration: change stage, buyer, numbers, item details and tick / untick test methods', '#/', 'edit_req'],
     ['Correct results during approval', 'Head of Lab / Administrator: open a submitted report → change results, requirements, tests or registration, then Approve', '#/', 'approve'],

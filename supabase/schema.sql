@@ -1,6 +1,6 @@
 -- =====================================================================
 --  Naturub Accessories Egypt – Laboratory Test Results App
---  Supabase database schema  –  version 17
+--  Supabase database schema  –  version 18
 --
 --  Run this whole file in: Supabase Dashboard > SQL Editor > New query > Run
 --  It is safe to run again: it creates what is missing and upgrades
@@ -303,6 +303,24 @@ begin
     if new.approved_at is null or new.approved_at > now() + interval '5 minutes' then
       new.approved_at := now();
     elsif new.approved_at < coalesce(new.tested_at, old.received_at) - interval '1 minute' then
+      raise exception 'The approval date cannot be before the testing date';
+    end if;
+  end if;
+  -- correcting dates later: only the Head of Laboratory / Administrator; dates stay in order and not in the future
+  if auth.uid() is not null and not public.has_role(array['admin','head']) and (
+       new.received_at is distinct from old.received_at
+    or (new.tested_at is distinct from old.tested_at and not (new.status = 'submitted' and old.status <> 'submitted'))
+    or (new.approved_at is distinct from old.approved_at and not (new.status = 'approved' and old.status <> 'approved'))) then
+    raise exception 'Only the Head of Laboratory or the Administrator can correct dates';
+  end if;
+  if (new.received_at, new.tested_at, new.approved_at) is distinct from (old.received_at, old.tested_at, old.approved_at) then
+    if greatest(new.received_at, new.tested_at, new.approved_at) > now() + interval '5 minutes' then
+      raise exception 'Dates cannot be in the future';
+    end if;
+    if new.tested_at < new.received_at - interval '1 minute' then
+      raise exception 'The testing date cannot be before the received date';
+    end if;
+    if new.approved_at < coalesce(new.tested_at, new.received_at) - interval '1 minute' then
       raise exception 'The approval date cannot be before the testing date';
     end if;
   end if;
