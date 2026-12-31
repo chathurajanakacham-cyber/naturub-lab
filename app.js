@@ -2534,6 +2534,7 @@ function specData(raw) {
   if (!d.stretch && (d.modulus || d.extension)) specMigrate(d);
   if (d.stretch) isoExtFix(d.stretch);
   if (!d.joint) d.joint = { item: '', packing: '', length: null };
+  if (!Array.isArray(raw?.jointList)) d.jointList = d.joint.item && d.joint.packing && d.joints === jointText(d.joint) ? [{ ...d.joint }] : [];
   if (d.shrinkTemp === undefined) d.shrinkTemp = '50';
   if (!Array.isArray(d.fastCodes)) d.fastCodes = [];
   if (!Array.isArray(d.finPick)) d.finPick = [];
@@ -2550,7 +2551,7 @@ function specDefault() {
     weight: { nominal: null, tol: 5 }, picks: '',
     sampleReq: '', sampleId: '',
     composition: [], yarns: [{ role: 'Warp', desc: '', material: 'Nylon', weight: null }, { role: 'Weft', desc: '', material: 'Nylon', weight: null }, { role: 'Elastane', desc: '', material: 'Spandex', weight: null }],
-    warp: '', weft: '', elastane: '', joints: '', joint: { item: '', packing: '', length: null }, fastness: 'ISO Standard',
+    warp: '', weft: '', elastane: '', joints: '', joint: { item: '', packing: '', length: null }, jointList: [], fastness: 'ISO Standard',
     shrinkMethod: 'AATCC 135', shrinkage: '', shrinkTemp: '50', finishing: 'None', fastPick: 'ISO Standard', fastCodes: [], finPick: [], logo: [], remarks: '',
     date: new Date().toISOString().slice(0, 10), decimals: 0,
   };
@@ -2583,6 +2584,7 @@ const jointItems = () => [...new Set(window.LAB.JOINTS.rules.map(r => r.item))];
 const jointPacks = item => { const rs = window.LAB.JOINTS.rules.filter(r => r.item === item); return rs.some(r => r.packs === '*') ? window.LAB.PACKINGS : window.LAB.PACKINGS.filter(p => rs.some(r => r.packs.includes(p))); };
 const jointRule = (item, pack) => window.LAB.JOINTS.rules.find(r => r.item === item && (r.packs === '*' || r.packs.includes(pack))) || null;
 const jointRateText = r => (r.per === 'roll' ? `${r.rate} joints / roll (${r.rollLen} m roll)` : `${r.rate}% (${r.rate} joints per 100 m)`);
+const jointsAuto = d => (d.jointList || []).map(j => jointText(j) || `${j.item} · ${j.packing}`).join('\n');
 function jointText(j) {
   const r = j && jointRule(j.item, j.packing); if (!r) return '';
   const L = num(j.length);
@@ -2692,9 +2694,14 @@ async function viewSpecEdit(id) {
         <label>Packing method<select data-j="packing" ${d.joint.item ? '' : 'disabled'}><option value="">— choose —</option>${(d.joint.item ? jointPacks(d.joint.item) : window.LAB.PACKINGS).map(pk => `<option ${d.joint.packing === pk ? 'selected' : ''}>${esc(pk)}</option>`).join('')}</select></label>
         <label>Packed unit length (m, optional)<input data-j="length" inputmode="decimal" value="${esc(d.joint.length ?? '')}" placeholder="e.g. 100"></label>
       </div>
+      <div class="fbtns"><button type="button" class="btn primary" id="jinc" ${d.joint.item && d.joint.packing ? '' : 'disabled'}>+ Include this packing method</button>
+        <span class="muted small">Choose the product item and a packing method, press Include, then choose the next packing method and include it too.</span></div>
+      ${(d.jointList || []).length ? `<table class="dtable jlist"><thead><tr><th>#</th><th>Packing method on this specification</th><th>Remarks</th><th></th></tr></thead><tbody>
+        ${d.jointList.map((j, i) => { const r = jointRule(j.item, j.packing); return `<tr><td>${i + 1}</td><td><b>${esc(jointText(j) || j.item + ' · ' + j.packing)}</b>${r ? '' : ' <span class="warn small">no agreed rate in the master table</span>'}</td><td class="small">${esc(r?.remarks || '')}</td>
+          <td class="nowrap">${i ? `<button type="button" class="link" data-jup="${i}" title="Move up">↑</button>` : ''}<button type="button" class="link bad" data-jdel="${i}">Remove</button></td></tr>`; }).join('')}</tbody></table>` : '<p class="muted small">No packing method included yet.</p>'}
       ${(() => { const r = jointRule(d.joint.item, d.joint.packing);
         return d.joint.item && d.joint.packing ? (r ? `<p class="calcline">Agreed rate (SL ${r.sl}): <b>${esc(jointRateText(r))}</b>${r.remarks ? ` <span class="muted small">· ${esc(r.remarks)}</span>` : ''}</p>` : '<p class="warn small">No agreed rate in the master table for this item and packing – type the joints below.</p>') : ''; })()}
-      <label>Joints on the specification sheet<input data-d="joints" value="${esc(d.joints)}" placeholder="filled in from the product item and packing method"></label>
+      <label>Joints on the specification sheet <small class="muted">(filled in from the list above – one line per packing method; you can still type here)</small><textarea data-d="joints" rows="${Math.max(2, (d.jointList || []).length)}" placeholder="filled in from the included packing methods">${esc(d.joints)}</textarea></label>
       <p class="calcline">Width <b>${esc(d.width.nominal ?? '—')} mm ± ${wt === null ? '—' : (+wt).toFixed(1)} mm</b> · Weight <b>${esc(d.weight.nominal ?? '—')} g ± ${esc(d.weight.tol ?? '—')}%</b>${num(d.weight.nominal) !== null && num(d.weight.tol) !== null ? ` (${rN(num(d.weight.nominal) * (1 - num(d.weight.tol) / 100), 3)} – ${rN(num(d.weight.nominal) * (1 + num(d.weight.tol) / 100), 3)} g)` : ''}</p>
     </section>
 
@@ -2892,7 +2899,6 @@ async function viewSpecEdit(id) {
       d.joint[ds.j] = ds.j === 'length' ? (v === '' ? null : num(v)) : v;
       if (ds.j === 'item' && d.joint.packing && !jointPacks(v).includes(d.joint.packing)) d.joint.packing = jointPacks(v).length === 1 ? jointPacks(v)[0] : '';
       if (ds.j === 'item' && !d.joint.packing && v && jointPacks(v).length === 1) d.joint.packing = jointPacks(v)[0];
-      const t = jointText(d.joint); if (t) d.joints = t;
       return redraw();
     }
     if (ds.d) { d[ds.d] = v; if (ds.d === 'sampleReq') { const f = $('#sfn'); if (f) f.textContent = specFileName(sp, d) + '.pdf'; } return; }
@@ -2915,6 +2921,19 @@ async function viewSpecEdit(id) {
     const b = e.target.closest('button'); if (!b) return;
     const ds = b.dataset;
     if (b.id === 'jtab') { await modal(`<div class="jmodal">${jointTableHtml()}</div>`); return; }
+    if (b.id === 'jinc' || b.dataset.jdel !== undefined || b.dataset.jup !== undefined) {
+      const auto = d.joints === jointsAuto(d) || !String(d.joints || '').trim();   // keep typed text unless it was the automatic one
+      d.jointList = d.jointList || [];
+      if (b.id === 'jinc') {
+        if (d.jointList.some(j => j.item === d.joint.item && j.packing === d.joint.packing && (j.length ?? null) === (d.joint.length ?? null))) return toast('This packing method is already included');
+        d.jointList.push({ item: d.joint.item, packing: d.joint.packing, length: d.joint.length ?? null });
+        d.joint = { item: d.joint.item, packing: '', length: null };   // ready for the next packing method of the same item
+      }
+      if (b.dataset.jdel !== undefined) d.jointList.splice(+b.dataset.jdel, 1);
+      if (b.dataset.jup !== undefined) { const i = +b.dataset.jup; [d.jointList[i - 1], d.jointList[i]] = [d.jointList[i], d.jointList[i - 1]]; }
+      if (auto) d.joints = jointsAuto(d);
+      return draw();   // a button press: redraw now (the delayed redraw is for typing)
+    }
     if (b.id === 'ssave') { if (await save()) { toast('Specification saved'); if (isNew) location.hash = '#/spec/' + sp.id; else draw(); } return; }
     if (b.id === 'sladdm') { const n = await ask('Modulus at what % extension?', true); if (n) { d.stretch.lines.push({ name: `Modulus at ${n.replace('%', '')}%`, unit: d.stretch.unit, kind: 'claim', nominal: null, tol: 25, tolType: '%' }); draw(); } }
     if (b.id === 'sladdr') { const n = await ask('Recovery after how long? (e.g. 30 secs, 1 min, 30 min)', true); if (n) { d.stretch.lines.push({ name: `Recovery – ${n}`, unit: '%', kind: 'min', min: 85 }); draw(); } }
@@ -2961,7 +2980,9 @@ async function viewSpecPrint(id) {
       <tr>${box('WOVEN/KNITTED (GAUGE)', esc(d.construction) + (d.gauge ? ' (' + esc(d.gauge) + ')' : ''))}${box('TOTAL WIDTH', d.width.nominal ? `${esc(d.width.nominal)} mm &nbsp; ± ${wt === null ? '' : (+wt).toFixed(1)} mm` : '')}</tr>
       <tr><td><h4>${modTitle}</h4><div class="spv left">${st.load ? `<div class="load">LOAD &nbsp; (${esc(st.load)} ${esc(st.unit)})</div>` : ''}${mtab}</div></td><td><h4>CONSTANT RATE OF EXTENSION [${esc(st.method)}]</h4><div class="spv">${etab}${otab}</div></td></tr>
       <tr>${box('COMPOSITION %', `<table class="spc">${(d.composition || []).map(c => `<tr><td>${esc(c.fiber)}</td><td>${esc(c.pct)}%</td></tr>`).join('')}</table>`)}${box('FINISHED ENDS PER 1cm [picks]', esc(d.picks))}</tr>
-      <tr>${box('WEIGHT / 100 cm', d.weight.nominal ? `${esc(d.weight.nominal)} g &nbsp;&nbsp; ± ${esc(d.weight.tol)}%` : '')}${box('JOINTS', esc(d.joints) + (() => { const r = d.joint && jointRule(d.joint.item, d.joint.packing); return r && r.remarks && d.joints === jointText(d.joint) ? `<div class="spnote">${esc(r.remarks)}</div>` : ''; })())}</tr>
+      <tr>${box('WEIGHT / 100 cm', d.weight.nominal ? `${esc(d.weight.nominal)} g &nbsp;&nbsp; ± ${esc(d.weight.tol)}%` : '')}${box('JOINTS', (d.jointList || []).length && d.joints === jointsAuto(d)
+        ? d.jointList.map(j => { const r = jointRule(j.item, j.packing); return `<div class="jline">${esc(jointText(j) || j.item + ' · ' + j.packing)}${r?.remarks ? `<div class="spnote">${esc(r.remarks)}</div>` : ''}</div>`; }).join('')
+        : esc(d.joints).replace(/\n/g, '<br>'))}</tr>
       <tr>${box('WARP YARN', lines(d.warp))}${box('WEFT YARN', lines(d.weft))}</tr>
       <tr>${box('ELASTANE', lines(d.elastane))}${box('COLOUR FASTNESS', esc(d.fastness))}</tr>
       <tr>${box(`SHRINKAGE${d.shrinkTemp ? ` (@ ${esc(d.shrinkTemp)} °C)` : ''} [${esc(d.shrinkMethod)}]`, esc(d.shrinkage))}${box('FINISHING ROUTE', esc(d.finishing))}</tr>

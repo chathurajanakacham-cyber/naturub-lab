@@ -480,3 +480,7 @@ section.dim #tpick, section.dim #xwrap { opacity: .4; pointer-events: none; }
 .chip.ghost { background: transparent; border: 1px dashed #c9d2e6; color: #555; }
 .tgtable tr.tghead td { background: #f3f5fa; font-weight: 700; font-size: .8rem; letter-spacing: .04em; text-transform: uppercase; color: #555; }
 .tgtable tr.tgloose td { font-size: .92em; }
+.jlist { margin: .5rem 0 .8rem; }
+.jlist td.nowrap { white-space: nowrap; text-align: right; }
+.jline + .jline { margin-top: 4px; padding-top: 4px; border-top: 1px dotted #bbb; }
+.jlist { width: 100%; } .jlist td { white-space: normal; } .jlist td.nowrap { white-space: nowrap; }
